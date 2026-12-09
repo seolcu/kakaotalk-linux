@@ -76,6 +76,6 @@ context.properties = { module.raop = false }
 
 ## 라이선스
 
-이 프로젝트의 코드는 MIT 라이선스예요. 릴리스의 `win32u.so`, `winex11.so`는 Wine(LGPL 2.1 이상)을 패치한 빌드로,
+이 프로젝트의 코드는 MIT 라이선스예요. 릴리스의 `win32u.so`, `winex11.so`, `riched20.dll`은 Wine(LGPL 2.1 이상)을 패치한 빌드로,
 패치와 빌드 방법은 `wine-patches/`, `scripts/build-wine-modules.sh`에 있어요.
 `fonts/NotoEmoji-Regular.ttf`는 SIL OFL 1.1 글꼴이에요(`fonts/OFL.txt`). 카카오톡은 카카오의 소프트웨어이고 카카오톡 약관을 따라요.
