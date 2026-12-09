@@ -20,6 +20,7 @@ jobs:
           path: |
             wine-out/win32u.so
             wine-out/winex11.so
+            wine-out/riched20.dll
 
   build:
     needs: wine-modules
