@@ -55,7 +55,8 @@ fetch "https://github.com/Open-Wine-Components/umu-launcher/releases/download/$U
 tar xf "$CACHE/umu-$UMU_VERSION.tar" -C "$BASE"
 
 say "$PROTON_TAG 받기 (약 570MB)"
-if [ ! -f "$BASE/$PROTON_DIR/proton" ]; then
+# The archive is deleted after unpacking, so one still in the cache means an earlier run was cut short.
+if [ ! -f "$BASE/$PROTON_DIR/proton" ] || [ -f "$CACHE/$PROTON_TAG.tar.gz" ]; then
     fetch "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/$PROTON_TAG/$PROTON_TAG-x86_64.tar.gz" \
         "$CACHE/$PROTON_TAG.tar.gz" "$PROTON_SHA256"
     # Unpack beside the target and rename, so an interrupted run never passes for a finished one.
