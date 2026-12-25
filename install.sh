@@ -101,7 +101,12 @@ if [ ! -f "$APP" ]; then
 fi
 
 "$BASE/kakaotalk-helper" extract-icon "$APP" "$ICONS/kakaotalk.png" || printf '주의: 아이콘을 만들지 못했어요.\n'
-sed "s|@BIN@|$BIN|" "$SRC/kakaotalk.desktop" > "$APPS/kakaotalk.desktop"
+# Quote the path as the desktop entry spec asks: a home folder may contain spaces.
+EXEC="${BIN//%/%%}/kakaotalk"
+while IFS= read -r line; do
+    [ "$line" != "Exec=@BIN@/kakaotalk" ] || line="Exec=\"$EXEC\""
+    printf '%s\n' "$line"
+done < "$SRC/kakaotalk.desktop" > "$APPS/kakaotalk.desktop"
 chmod 0644 "$APPS/kakaotalk.desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q "${ICONS%/256x256/apps}" 2>/dev/null || true
