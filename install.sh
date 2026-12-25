@@ -42,6 +42,10 @@ done
   Arch: multilib 저장소를 켜고 sudo pacman -S lib32-glibc"
 fc-list :lang=ko 2>/dev/null | grep -q . || printf '주의: 한글 글꼴이 없어요. Noto Sans CJK 글꼴 설치를 권해요.\n'
 
+if [ -x "$BASE/kakaotalk-helper" ] && KAKAO_PREFIX="$BASE/prefix" "$BASE/kakaotalk-helper" running; then
+    die "카카오톡을 먼저 종료한 뒤 다시 실행해 주세요."
+fi
+
 mkdir -p "$BASE" "$BIN" "$APPS" "$ICONS" "$CACHE"
 
 say "umu-launcher $UMU_VERSION 받기"

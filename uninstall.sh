@@ -8,7 +8,7 @@ BASE="$DATA/kakaotalk-linux"
 read -r -p "카카오톡과 이 PC의 대화 데이터를 지울까요? 서버에 있는 대화는 지워지지 않아요. [y/N] " answer
 [ "$answer" = y ] || [ "$answer" = Y ] || exit 0
 
-if [ -x "$BASE/kakaotalk-helper" ] && "$BASE/kakaotalk-helper" running; then
+if [ -x "$BASE/kakaotalk-helper" ] && KAKAO_PREFIX="$BASE/prefix" "$BASE/kakaotalk-helper" running; then
     echo "카카오톡을 먼저 종료한 뒤 다시 실행해 주세요."
     exit 1
 fi
