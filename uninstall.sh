@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Removes KakaoTalk and everything install.sh added, including local chat data.
+# Removes KakaoTalk and its local chat data. Keeps the shared umu runtime and the fcitx5 setting.
 set -Eeuo pipefail
 
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -16,3 +16,6 @@ rm -rf -- "$BASE" "${XDG_CACHE_HOME:-$HOME/.cache}/kakaotalk-linux"
 rm -f -- "$HOME/.local/bin/kakaotalk" "$DATA/applications/kakaotalk.desktop" \
     "$DATA/icons/hicolor/256x256/apps/kakaotalk.png"
 echo "지웠어요. umu 실행 환경(~/.local/share/umu)은 다른 앱이 쓸 수 있어서 남겨 뒀어요."
+if grep -qx 'UseOnTheSpot=True' "${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5/conf/xim.conf" 2>/dev/null; then
+    echo "fcitx5의 UseOnTheSpot 설정도 그대로 남아 있어요."
+fi

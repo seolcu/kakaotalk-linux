@@ -46,7 +46,7 @@ Ubuntu에는 기본으로 들어 있어요.
 
 ## 문제 해결
 
-터미널에서 `kakaotalk`을 실행하면 오류 메시지를 볼 수 있어요. 이슈를 올릴 때 배포판, 데스크톱 환경과 함께 적어 주세요.
+터미널에서 `~/.local/bin/kakaotalk`을 실행하면 오류 메시지를 볼 수 있어요. 이슈를 올릴 때 배포판, 데스크톱 환경과 함께 적어 주세요.
 
 **fcitx5 사용자:** 설치 스크립트가 `~/.config/fcitx5/conf/xim.conf`에 `UseOnTheSpot=True`를 넣어요(fcitx5 설정 → 애드온 → XIM의
 "Use On The Spot Style for XIM"). 이 값이 꺼져 있으면 조합 중인 글자가 입력란 대신 fcitx5의 작은 창에 따로 떠요.
@@ -67,7 +67,7 @@ context.properties = { module.raop = false }
 ./uninstall.sh
 ```
 
-이 PC의 대화 데이터도 함께 지워져요.
+이 PC의 대화 데이터도 함께 지워져요. 다른 앱도 쓸 수 있는 umu 실행 환경(`~/.local/share/umu`)과 위의 fcitx5 설정은 남겨 둬요.
 
 ## 더 보기
 
