@@ -53,7 +53,12 @@ say "$PROTON_TAG 받기 (약 570MB)"
 if [ ! -f "$BASE/$PROTON_DIR/proton" ]; then
     fetch "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/$PROTON_TAG/$PROTON_TAG-x86_64.tar.gz" \
         "$CACHE/$PROTON_TAG.tar.gz" "$PROTON_SHA256"
-    tar xzf "$CACHE/$PROTON_TAG.tar.gz" -C "$BASE"
+    # Unpack beside the target and rename, so an interrupted run never passes for a finished one.
+    rm -rf -- "$BASE/proton.part" "${BASE:?}/$PROTON_DIR"
+    mkdir "$BASE/proton.part"
+    tar xzf "$CACHE/$PROTON_TAG.tar.gz" -C "$BASE/proton.part"
+    mv "$BASE/proton.part/$PROTON_DIR" "$BASE/$PROTON_DIR"
+    rmdir "$BASE/proton.part"
     rm -f -- "$CACHE/$PROTON_TAG.tar.gz"
 fi
 
