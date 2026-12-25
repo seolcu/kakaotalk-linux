@@ -123,6 +123,8 @@ if command -v fcitx5 >/dev/null; then
         if grep -q '^UseOnTheSpot=' "$XIM_CONF" 2>/dev/null; then
             sed -i 's/^UseOnTheSpot=.*/UseOnTheSpot=True/' "$XIM_CONF"
         else
+            # The file may lack a final newline; appending would then corrupt its last setting.
+            [ ! -s "$XIM_CONF" ] || [ -z "$(tail -c 1 "$XIM_CONF")" ] || echo >> "$XIM_CONF"
             printf 'UseOnTheSpot=True\n' >> "$XIM_CONF"
         fi
         FCITX_RELOGIN=1
