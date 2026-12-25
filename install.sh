@@ -20,7 +20,8 @@ source "$SRC/versions.env"
 
 fetch() { # url file sha256 (empty to skip the check)
     if [ ! -f "$2" ] || { [ -n "$3" ] && ! echo "$3  $2" | sha256sum -c --status -; }; then
-        curl -fL --retry 3 --progress-bar -o "$2.part" "$1"
+        curl -fL --retry 3 --progress-bar -o "$2.part" "$1" ||
+            die "$(basename "$2") 파일을 내려받지 못했어요. 인터넷 연결과 남은 디스크 공간을 확인하고 다시 실행해 주세요."
         mv "$2.part" "$2"
     fi
     if [ -n "$3" ]; then
@@ -99,7 +100,8 @@ if [ ! -f "$APP" ]; then
     # winemenubuilder would add Wine's own menu entries and desktop shortcuts.
     WINEDLLOVERRIDES="winemenubuilder.exe=d" WINEPREFIX="$BASE/prefix" GAMEID=umu-kakaotalk STORE=none \
         PROTONPATH="$BASE/$PROTON_DIR" PROTON_USE_XALIA=0 \
-        python3 -I "$BASE/umu/umu-run" "$CACHE/KakaoTalk_Setup.exe" /S
+        python3 -I "$BASE/umu/umu-run" "$CACHE/KakaoTalk_Setup.exe" /S ||
+        die "카카오톡 설치에 실패했어요. 위에 나온 메시지를 확인해 주세요."
     [ -f "$APP" ] || die "카카오톡 설치에 실패했어요."
     rm -f -- "$CACHE/KakaoTalk_Setup.exe"
 fi
