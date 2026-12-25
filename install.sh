@@ -71,7 +71,10 @@ else
     for name in kakaotalk-helper kakao-ctl.exe comdlg32.dll win32u.so winex11.so riched20.dll SHA256SUMS; do
         fetch "https://github.com/$REPO/releases/download/$RELEASE/$name" "$ASSETS/$name" ""
     done
-    (cd "$ASSETS" && sha256sum -c --status SHA256SUMS) || die "구성 요소 체크섬이 맞지 않아요."
+    (cd "$ASSETS" && sha256sum -c --status SHA256SUMS) || {
+        rm -rf -- "$ASSETS" # Otherwise the next run would reuse the same bad files.
+        die "구성 요소 체크섬이 맞지 않아요. 다시 실행해 주세요."
+    }
 fi
 install -m 0755 "$ASSETS/kakaotalk-helper" "$BASE/kakaotalk-helper"
 install -m 0644 "$ASSETS/kakao-ctl.exe" "$ASSETS/comdlg32.dll" "$BASE/"
@@ -85,6 +88,8 @@ install -m 0755 "$SRC/kakaotalk" "$BIN/kakaotalk"
 APP="$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
 if [ ! -f "$APP" ]; then
     say "카카오 공식 설치 파일 받기"
+    # Kakao publishes no checksum and updates this file in place, so never reuse an earlier copy.
+    rm -f -- "$CACHE/KakaoTalk_Setup.exe"
     fetch "$SETUP_URL" "$CACHE/KakaoTalk_Setup.exe" ""
     say "카카오톡 설치 (처음에는 실행 환경도 받아서 몇 분 걸려요)"
     # winemenubuilder would add Wine's own menu entries and desktop shortcuts.
@@ -92,6 +97,7 @@ if [ ! -f "$APP" ]; then
         PROTONPATH="$BASE/$PROTON_DIR" PROTON_USE_XALIA=0 \
         python3 -I "$BASE/umu/umu-run" "$CACHE/KakaoTalk_Setup.exe" /S
     [ -f "$APP" ] || die "카카오톡 설치에 실패했어요."
+    rm -f -- "$CACHE/KakaoTalk_Setup.exe"
 fi
 
 "$BASE/kakaotalk-helper" extract-icon "$APP" "$ICONS/kakaotalk.png" || printf '주의: 아이콘을 만들지 못했어요.\n'
