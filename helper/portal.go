@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"unicode"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -25,6 +26,24 @@ func respond(base, text string) {
 	if os.WriteFile(base+".resp.tmp", []byte(text), 0o600) == nil {
 		os.Rename(base+".resp.tmp", base+".resp")
 	}
+}
+
+// portalGlob converts a Windows file pattern. Portal globs are case-sensitive, so "*.jpg" would hide
+// IMG_1.JPG, and "*.*" would hide names without a dot.
+func portalGlob(pattern string) string {
+	if pattern == "*.*" {
+		return "*"
+	}
+	var out strings.Builder
+	for _, r := range pattern {
+		lower, upper := unicode.ToLower(r), unicode.ToUpper(r)
+		if lower == upper {
+			out.WriteRune(r)
+		} else {
+			out.WriteString("[" + string(lower) + string(upper) + "]")
+		}
+	}
+	return out.String()
 }
 
 func choose(req []string) (string, error) {
@@ -51,7 +70,7 @@ func choose(req []string) (string, error) {
 		f := fileFilter{Name: req[i]}
 		for _, g := range strings.Split(req[i+1], ";") {
 			if g = strings.TrimSpace(g); g != "" {
-				f.Rules = append(f.Rules, filterRule{0, g})
+				f.Rules = append(f.Rules, filterRule{0, portalGlob(g)})
 			}
 		}
 		if f.Name != "" && len(f.Rules) > 0 {
