@@ -15,7 +15,12 @@ import (
 
 const audioDeviceLimit = 64
 
-var audioSection = regexp.MustCompile(`(?m)^\[Software\\\\Wine\\\\Drivers\\\\winepulse\.drv\\\\devices[^\]]*\][^\[]*`)
+var (
+	// Match full Wine .reg sections line-by-line until the next section header at column 0,
+	// so brackets inside device names or values never cut a match short.
+	audioSection  = regexp.MustCompile(`(?m)^\[Software\\\\Wine\\\\Drivers\\\\winepulse\.drv\\\\devices(?:\\\\|\])[^\n]*(?:\n(?:[^\[\n][^\n]*)?)*`)
+	policySection = regexp.MustCompile(`(?m)^\[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Policies\\\\Explorer\][^\n]*`)
+)
 
 // preparePrefix runs while Wine is stopped. Wine keeps every audio device it has ever seen and
 // scans the list once per device. On a shared network with AirPlay discovery, this grew to about
@@ -25,7 +30,7 @@ func preparePrefix(prefix string) error {
 	path := filepath.Join(prefix, "user.reg")
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return nil
+		return linkEmojiFont(prefix)
 	}
 	if err != nil {
 		return err
@@ -37,11 +42,32 @@ func preparePrefix(prefix string) error {
 	}
 	const policy = `[Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer]`
 	if !bytes.Contains(out, []byte("NoTrayItemsDisplay")) {
-		if i := bytes.Index(out, []byte(policy)); i >= 0 {
-			eol := i + bytes.IndexByte(out[i:], '\n') + 1
-			out = append(out[:eol:eol], append([]byte("\"NoTrayItemsDisplay\"=dword:00000001\n"), out[eol:]...)...)
+		if loc := policySection.FindIndex(out); loc != nil {
+			pos := loc[1]
+			for pos < len(out) && out[pos] == '\n' {
+				next := pos + 1
+				if next >= len(out) || out[next] != '#' {
+					break
+				}
+				if nl := bytes.IndexByte(out[next:], '\n'); nl >= 0 {
+					pos = next + nl
+				} else {
+					pos = len(out)
+				}
+			}
+			var buf bytes.Buffer
+			buf.Grow(len(out) + 64)
+			buf.Write(out[:pos])
+			buf.WriteString("\n\"NoTrayItemsDisplay\"=dword:00000001")
+			if pos < len(out) && out[pos] == '\n' {
+				buf.Write(out[pos:])
+			} else {
+				buf.WriteByte('\n')
+			}
+			out = buf.Bytes()
 		} else {
-			out = append(bytes.TrimRight(out, "\n"), []byte(fmt.Sprintf("\n\n%s %d\n\"NoTrayItemsDisplay\"=dword:00000001\n", policy, time.Now().Unix()))...)
+			trimmed := bytes.TrimRight(out, "\n")
+			out = append(trimmed[:len(trimmed):len(trimmed)], []byte(fmt.Sprintf("\n\n%s %d\n\"NoTrayItemsDisplay\"=dword:00000001\n", policy, time.Now().Unix()))...)
 		}
 	}
 	if !bytes.Equal(out, data) {
@@ -58,9 +84,35 @@ func preparePrefix(prefix string) error {
 const emojiLink = `NOTOEMOJI-REGULAR.TTF,Noto Emoji\0`
 
 var (
-	fontLinkSection = regexp.MustCompile(`(?s)\[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontLink\\\\SystemLink\][^\n]*\n.*?\n\n`)
+	fontLinkSection = regexp.MustCompile(`(?m)^\[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontLink\\\\SystemLink\][^\n]*(?:\n(?:[^\[\n][^\n]*)?)*`)
 	fontLinkValue   = regexp.MustCompile(`(?m)^("[^"\n]+"=str\(7\):")((?:[^"\\\n]|\\.)*)"$`)
 )
+
+func endsWithNulEscape(b []byte) bool {
+	if len(b) < 2 || b[len(b)-1] != '0' {
+		return false
+	}
+	slashes := 0
+	for i := len(b) - 2; i >= 0 && b[i] == '\\'; i-- {
+		slashes++
+	}
+	return slashes%2 == 1
+}
+
+func appendEmojiLink(line []byte) []byte {
+	m := fontLinkValue.FindSubmatch(line)
+	prefix, val := m[1], m[2]
+	sep := ""
+	if len(val) > 0 && !endsWithNulEscape(val) {
+		sep = `\0`
+	}
+	out := make([]byte, 0, len(prefix)+len(val)+len(sep)+len(emojiLink)+1)
+	out = append(out, prefix...)
+	out = append(out, val...)
+	out = append(out, sep...)
+	out = append(out, emojiLink...)
+	return append(out, '"')
+}
 
 // linkEmojiFont makes Noto Emoji a fallback for the fonts KakaoTalk uses. Wine's GDI cannot draw
 // colour fonts, so emoji are monochrome. Above the BMP, this needs the patched win32u.so.
@@ -73,20 +125,33 @@ func linkEmojiFont(prefix string) error {
 	if err != nil {
 		return err
 	}
-	section := fontLinkSection.Find(data)
-	if section == nil || bytes.Contains(section, []byte("Noto Emoji")) {
+	loc := fontLinkSection.FindIndex(data)
+	if loc == nil {
 		return nil
 	}
-	updated := fontLinkValue.ReplaceAll(section, []byte(`${1}${2}`+emojiLink+`"`))
-	updated = bytes.TrimRight(updated, "\n")
+	section := data[loc[0]:loc[1]]
+	if bytes.Contains(section, []byte("Noto Emoji")) {
+		return nil
+	}
+	trimmed := bytes.TrimRight(section, "\n")
+	trailing := section[len(trimmed):]
+	if len(trailing) == 0 {
+		trailing = []byte("\n")
+	}
+	updated := fontLinkValue.ReplaceAllFunc(trimmed, appendEmojiLink)
+	updated = updated[:len(updated):len(updated)]
 	for _, name := range []string{"Malgun Gothic", "맑은 고딕", "Noto Sans CJK KR", "Tahoma", "Segoe UI", "System"} {
 		if !bytes.Contains(updated, []byte(`"`+name+`"=str(7)`)) {
 			updated = append(updated, []byte("\n\""+name+`"=str(7):"`+emojiLink+`"`)...)
 		}
 	}
-	updated = append(updated, "\n\n"...)
-	out := bytes.Replace(data, section, updated, 1)
-	if err := os.WriteFile(path+".tmp", out, 0o644); err != nil {
+	var out bytes.Buffer
+	out.Grow(len(data) - len(section) + len(updated) + len(trailing))
+	out.Write(data[:loc[0]])
+	out.Write(updated)
+	out.Write(trailing)
+	out.Write(data[loc[1]:])
+	if err := os.WriteFile(path+".tmp", out.Bytes(), 0o644); err != nil {
 		return err
 	}
 	return os.Rename(path+".tmp", path)
