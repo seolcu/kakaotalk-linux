@@ -126,20 +126,27 @@ command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q "${ICONS
 # fcitx5 offers XIM clients on-the-spot preedit only with UseOnTheSpot=True (off by default), so
 # otherwise the syllable being composed shows in fcitx5's own popup instead of the message box.
 # The style list is fixed when fcitx5 starts; KWin may own the process, so ask for a re-login.
+enable_on_the_spot() { # config file
+    mkdir -p "$(dirname "$1")" || return
+    if grep -q '^UseOnTheSpot=' "$1" 2>/dev/null; then
+        sed -i 's/^UseOnTheSpot=.*/UseOnTheSpot=True/' "$1"
+    else
+        # The file may lack a final newline; appending would then corrupt its last setting.
+        [ ! -s "$1" ] || [ -z "$(tail -c 1 "$1")" ] || echo >> "$1" || return
+        printf 'UseOnTheSpot=True\n' >> "$1"
+    fi
+}
 FCITX_RELOGIN=
 if command -v fcitx5 >/dev/null; then
     XIM_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5/conf/xim.conf"
     if ! grep -qx 'UseOnTheSpot=True' "$XIM_CONF" 2>/dev/null; then
         say "fcitx5 설정: 조합 중인 글자를 입력란 안에 표시"
-        mkdir -p "$(dirname "$XIM_CONF")"
-        if grep -q '^UseOnTheSpot=' "$XIM_CONF" 2>/dev/null; then
-            sed -i 's/^UseOnTheSpot=.*/UseOnTheSpot=True/' "$XIM_CONF"
+        # KakaoTalk is installed by now, so a read-only config must not make this look like a failure.
+        if enable_on_the_spot "$XIM_CONF"; then
+            FCITX_RELOGIN=1
         else
-            # The file may lack a final newline; appending would then corrupt its last setting.
-            [ ! -s "$XIM_CONF" ] || [ -z "$(tail -c 1 "$XIM_CONF")" ] || echo >> "$XIM_CONF"
-            printf 'UseOnTheSpot=True\n' >> "$XIM_CONF"
+            printf '주의: fcitx5 설정을 바꾸지 못했어요. %s 파일에 UseOnTheSpot=True를 직접 넣어 주세요.\n' "$XIM_CONF"
         fi
-        FCITX_RELOGIN=1
     fi
 fi
 
