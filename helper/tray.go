@@ -264,15 +264,41 @@ func runTray() error {
 		return err
 	}
 
-	registered := false
+	// A watcher forgets the item when it gives up its name, even if it takes the name back at once, as
+	// Waybar does on the same connection when it reloads. Polling alone misses that, so signals say
+	// when to register again. Polling still retries a failed registration.
+	if err := conn.AddMatchSignal(dbus.WithMatchSender("org.freedesktop.DBus"), dbus.WithMatchInterface("org.freedesktop.DBus"),
+		dbus.WithMatchMember("NameOwnerChanged"), dbus.WithMatchArg(0, watcherName)); err != nil {
+		return err
+	}
+	signals := make(chan *dbus.Signal, 16)
+	conn.Signal(signals)
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+
+	registered := "" // Unique name of the watcher that has the item.
 	bus := conn.BusObject()
 	for {
-		var hasWatcher bool
-		bus.Call("org.freedesktop.DBus.NameHasOwner", 0, watcherName).Store(&hasWatcher)
-		if hasWatcher && !registered {
-			registered = conn.Object(watcherName, watcherPath).Call(watcherName+".RegisterStatusNotifierItem", 0, itemName).Err == nil
-		} else if !hasWatcher {
-			registered = false
+		var owner string
+		for {
+			owner = ""
+			bus.Call("org.freedesktop.DBus.GetNameOwner", 0, watcherName).Store(&owner)
+			// Signals sent before the reply are already queued. Take them now, or an old one would
+			// cause a second registration after this one.
+			if len(signals) == 0 {
+				break
+			}
+			for len(signals) > 0 {
+				if watcherLost(<-signals) {
+					registered = ""
+				}
+			}
+		}
+		if owner != registered {
+			registered = ""
+			if owner != "" && conn.Object(owner, watcherPath).Call(watcherName+".RegisterStatusNotifierItem", 0, itemName).Err == nil {
+				registered = owner
+			}
 		}
 		running := kakaoRunning()
 		state.Lock()
@@ -282,6 +308,23 @@ func runTray() error {
 		if stop {
 			return nil
 		}
-		time.Sleep(3 * time.Second)
+		select {
+		case s, ok := <-signals:
+			if !ok {
+				signals = nil // The bus is gone. Do not spin on the closed channel.
+			} else if watcherLost(s) {
+				registered = ""
+			}
+		case <-ticker.C:
+		}
 	}
+}
+
+// watcherLost reports whether s says that a watcher gave up its name.
+func watcherLost(s *dbus.Signal) bool {
+	if s == nil || s.Name != "org.freedesktop.DBus.NameOwnerChanged" || len(s.Body) != 3 || s.Body[0] != watcherName {
+		return false
+	}
+	old, _ := s.Body[1].(string)
+	return old != ""
 }
