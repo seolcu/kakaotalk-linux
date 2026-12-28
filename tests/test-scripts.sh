@@ -393,6 +393,93 @@ test_uninstall_deletes_no_folder_as_launcher() {
     exists "$HOME/.local/bin/kakaotalk/file"
 }
 
+hidden_is_reported() { # folder to lock, then each path in it that must be reported
+    local folder="$1" path
+    shift
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/256x256/apps"
+    touch "$HOME/.local/share/applications/kakaotalk.desktop" \
+        "$HOME/.local/share/icons/hicolor/256x256/apps/kakaotalk.png"
+    chmod 000 "$folder"
+    ! run "$ROOT/uninstall.sh" <<< y || fail "exit code hides the error"
+    chmod 700 "$folder"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+    for path in "$@"; do
+        exists "$path"
+        has "  $path (접근할 수 없어서 확인하지 못했어요)"
+    done
+    [ "$(grep -c '^  ' "$OUT")" = "$#" ] || { cat "$OUT"; fail "reported more than $# paths"; }
+}
+
+test_uninstall_hidden_data_folder() {
+    hidden_is_reported "$HOME/.local/share" "$BASE" "$HOME/.local/share/applications/kakaotalk.desktop" \
+        "$HOME/.local/share/icons/hicolor/256x256/apps/kakaotalk.png"
+    exists "$BASE/prefix/drive_c/chat.db"
+    gone "$HOME/.local/bin/kakaotalk"
+    gone "$HOME/.cache/kakaotalk-linux"
+}
+
+test_uninstall_hidden_launcher() {
+    hidden_is_reported "$HOME/.local/bin" "$HOME/.local/bin/kakaotalk"
+    gone "$BASE"
+}
+
+test_uninstall_hidden_menu_entry() {
+    hidden_is_reported "$HOME/.local/share/applications" "$HOME/.local/share/applications/kakaotalk.desktop"
+    gone "$BASE"
+}
+
+test_uninstall_hidden_icon() { # The locked folder is not the one right above the file.
+    hidden_is_reported "$HOME/.local/share/icons" "$HOME/.local/share/icons/hicolor/256x256/apps/kakaotalk.png"
+    gone "$BASE"
+}
+
+test_uninstall_hidden_cache() {
+    hidden_is_reported "$HOME/.cache" "$HOME/.cache/kakaotalk-linux"
+    gone "$BASE"
+}
+
+test_uninstall_hidden_link_targets() {
+    prepare_uninstall "$T/locked/disk" "$T/locked/disk/prefix"
+    rmdir "$HOME/.cache/kakaotalk-linux"
+    mkdir "$T/locked/cache"
+    touch "$T/locked/cache/umu-1.tar"
+    ln -s "$T/locked/cache" "$HOME/.cache/kakaotalk-linux"
+    chmod 000 "$T/locked"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
+    chmod 700 "$T/locked"
+    exists "$T/locked/disk/prefix/drive_c/chat.db"
+    has "$T/locked/disk (접근할 수 없어서 확인하지 못했어요)"
+    has "내려받은 설치 파일은 $T/locked/cache"
+}
+
+test_uninstall_not_installed() {
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    [ "$(cat "$OUT")" = "지웠어요.
+umu 실행 환경(~/.local/share/umu)은 다른 앱이 쓸 수 있어서 남겨 뒀어요." ] || { cat "$OUT"; fail "wrong output"; }
+    # Folders on the way that are a file, or a link that loops, hold nothing either.
+    touch "$HOME/.local"
+    ln -s .cache "$HOME/.cache"
+    run "$ROOT/uninstall.sh" <<< y || { cat "$OUT"; fail "uninstall failed"; }
+    has "지웠어요."
+    hasnt "아래 위치"
+}
+
+test_uninstall_target_name_ends_with_newline() {
+    prepare_uninstall "$T/disk"$'\n' "$T/disk"$'\n/prefix'
+    mkdir "$T/disk"
+    touch "$T/disk/family-photo.jpg"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
+    exists "$T/disk/family-photo.jpg"
+    exists "$BASE/prefix/drive_c/chat.db"
+    exists "$HOME/.local/bin/kakaotalk"
+    has "아무것도 지우지 않았어요"
+    # Nor may the other folder be emptied while the real one is not mounted.
+    mv "$T/disk"$'\n' "$T/unmounted"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
+    exists "$T/disk/family-photo.jpg"
+}
+
 test_install_finishes_with_read_only_fcitx_config() {
     prepare_install
     stub fcitx5 <<< 'exit 0'

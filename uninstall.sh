@@ -30,6 +30,18 @@ resolve() {
     return 1
 }
 
+# Whether a path is known not to exist. [ -e ] is also false for what this user may not look at, such as
+# anything in a folder without the x permission. Only the error from opening it tells the two apart.
+is_missing() { # path
+    local error
+    if [ -e "$1" ] || [ -L "$1" ]; then return 1; fi
+    error="$(LC_ALL=C; { : < "$1"; } 2>&1)" || true
+    case "$error" in
+        *": No such file or directory" | *": Not a directory" | *": Too many levels of symbolic links") return 0 ;;
+    esac
+    return 1
+}
+
 # rm removes a symlink but not the folder behind it, where the chat data may really be. That folder may
 # also hold unrelated files, so show it and ask before emptying it. $BASE goes last: it leads to the prefix.
 # These are resolved only once, because deleting one folder can change where the other link leads.
@@ -37,6 +49,11 @@ REALS=()
 for path in "$BASE/prefix" "$BASE"; do
     [ -L "$path" ] || continue
     real="$(resolve "$path")" || continue # A link that loops leads to no data.
+    # $(...) drops newlines at the end of a folder name, and what is left may name an unrelated folder.
+    if { [ -e "$path" ] || [ -e "$real" ]; } && ! [ "$path" -ef "$real" ]; then
+        printf '%s 링크가 가리키는 폴더를 정확히 알 수 없어서 아무것도 지우지 않았어요. 폴더 이름 끝에 줄바꿈이 있는지 확인해 주세요.\n' "$path"
+        exit 1
+    fi
     # A prefix linked to somewhere inside the data folder goes with that folder.
     if [ "$path" != "$BASE" ] && is_inside "$real" "$(resolve "$BASE")"; then continue; fi
     REALS+=("$real")
@@ -70,7 +87,12 @@ is_kept() { # path
 remove() { # rm-options path
     local options="$1" place kept
     shift
-    [ -e "$1" ] || [ -L "$1" ] || return 0
+    if is_missing "$1"; then return; fi
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        left "$1" "접근할 수 없어서 확인하지 못했어요"
+        STATUS=1
+        return
+    fi
     place="$(resolve "${1%/*}")/${1##*/}"
     if is_kept "$place"; then
         left "$1" "지우지 않은 폴더 안에 있어서 남겨 뒀어요"
@@ -89,6 +111,11 @@ EMPTIED=/dev/null
 for real in "${REALS[@]}"; do
     if is_inside "$real" "$EMPTIED"; then continue; fi # Went with the folder around it.
     if is_kept "$real"; then continue; fi # Kept with the folder around it.
+    if [ ! -e "$real" ] && ! is_missing "$real"; then
+        keep "$real" "접근할 수 없어서 확인하지 못했어요"
+        STATUS=1
+        continue
+    fi
     if [ ! -d "$real" ]; then # Perhaps on a drive that is not mounted now.
         keep "$real" "찾을 수 없어서 확인하지 못했어요"
         continue
@@ -135,7 +162,8 @@ else
     printf '  %s\n' "${LEFT[@]}"
 fi
 # Only downloads, so not worth a question. An empty or missing folder is not worth a mention either.
-if [ -d "$CACHE_REAL" ] && { ! entries="$(ls -A -- "$CACHE_REAL" 2>/dev/null)" || [ -n "$entries" ]; }; then
+if [ -n "$CACHE_REAL" ] && ! is_missing "$CACHE_REAL" \
+    && { ! entries="$(ls -A -- "$CACHE_REAL" 2>/dev/null)" || [ -n "$entries" ]; }; then
     echo "내려받은 설치 파일은 $CACHE_REAL 에 남아 있어요."
 fi
 echo "umu 실행 환경(~/.local/share/umu)은 다른 앱이 쓸 수 있어서 남겨 뒀어요."
