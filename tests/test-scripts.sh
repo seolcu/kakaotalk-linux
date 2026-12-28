@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# Runs install.sh and uninstall.sh in throwaway home folders, with downloads and Proton stubbed out.
+# Usage: tests/test-scripts.sh. Needs no network and never touches the real home folder.
+set -Eeuo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf -- "$TMP"' EXIT
+FAILED=0
+
+fail() { printf '    %s\n' "$1"; exit 1; }
+has() { grep -qF -- "$1" "$OUT" || { cat "$OUT"; fail "expected in output: $1"; }; }
+hasnt() { ! grep -qF -- "$1" "$OUT" || { cat "$OUT"; fail "unexpected in output: $1"; }; }
+exists() { [ -e "$1" ] || fail "should still exist: $1"; }
+gone() { [ ! -e "$1" ] && [ ! -L "$1" ] || fail "should be gone: $1"; }
+
+stub() { # name, body on stdin
+    { printf '#!/usr/bin/env bash\n'; cat; } > "$STUBS/$1"
+    chmod +x "$STUBS/$1"
+}
+
+run() { # script, answers on stdin
+    env -i HOME="$HOME" PATH="$STUBS:/usr/bin:/bin" LC_ALL=C.UTF-8 STUB_LOG="$LOG" SETUP_FAILS="${SETUP_FAILS:-}" \
+        CURL_FAILS="${CURL_FAILS:-}" KAKAOTALK_LINUX_ASSETS="$T/assets" bash "$1" > "$OUT" 2>&1
+}
+
+setup() {
+    T="$TMP/$1" OUT="$TMP/$1/out" LOG="$TMP/$1/log" STUBS="$TMP/$1/stubs"
+    export HOME="$T/home folder"
+    BASE="$HOME/.local/share/kakaotalk-linux"
+    mkdir -p "$HOME" "$STUBS" "$T/src" "$T/assets"
+    : > "$LOG"
+
+    stub uname <<< 'echo x86_64'
+    stub id <<< 'echo 1000'
+    stub fc-list <<< 'echo "/fonts/ko.ttc: Noto Sans CJK KR"'
+    stub gdbus <<< 'echo true'
+    stub curl << 'STUB'
+[ -z "$CURL_FAILS" ] || exit 22
+echo curl >> "$STUB_LOG"
+while [ "$1" != -o ]; do shift; done
+echo setup > "$2"
+STUB
+    # Stands in for umu-run running Kakao's setup, which writes the program before it is finished.
+    stub python3 << 'STUB'
+echo setup >> "$STUB_LOG"
+app="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk"
+mkdir -p "$app"
+echo exe > "$app/KakaoTalk.exe"
+[ -z "$SETUP_FAILS" ] || exit 1
+echo done > "$app/finished"
+STUB
+}
+
+prepare_install() {
+    local asset proton=GE-Test umu
+    cp -R "$ROOT/fonts" "$ROOT/kakaotalk" "$ROOT/kakaotalk.desktop" "$T/src/"
+    # The 32-bit loader check uses an absolute path, which a test machine may lack.
+    sed 's|/lib/ld-linux.so.2|/bin/sh|' "$ROOT/install.sh" > "$T/src/install.sh"
+    for asset in kakao-ctl.exe comdlg32.dll win32u.so winex11.so riched20.dll; do echo x > "$T/assets/$asset"; done
+    printf '#!/bin/sh\n[ "$1" != running ]\n' > "$T/assets/kakaotalk-helper"
+    umu="$HOME/.cache/kakaotalk-linux/umu-1.tar"
+    mkdir -p "$BASE/$proton/files/lib/wine/"{x86_64-unix,x86_64-windows} "${umu%/*}" "$T/umu"
+    touch "$BASE/$proton/proton" "$T/umu/umu-run"
+    tar cf "$umu" -C "$T" umu
+    cat > "$T/src/versions.env" <<ENV
+UMU_VERSION=1
+UMU_SHA256=$(sha256sum "$umu" | cut -d' ' -f1)
+PROTON_DIR=$proton
+PROTON_TAG=$proton
+PROTON_SHA256=none
+ENV
+}
+
+setups() { grep -c '^setup$' "$LOG" || true; }
+
+test_install_retries_failed_setup() {
+    prepare_install
+    ! SETUP_FAILS=1 run "$T/src/install.sh" || fail "install passed though the setup failed"
+    has "카카오톡 설치에 실패했어요"
+    exists "$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
+    # A retry that cannot even download the setup must not make the next one skip it.
+    ! CURL_FAILS=1 run "$T/src/install.sh" || fail "install passed though the download failed"
+    run "$T/src/install.sh" || { cat "$OUT"; fail "retry failed"; }
+    has "설치 완료"
+    [ "$(setups)" = 2 ] || fail "setup ran $(setups) times, not 2"
+    exists "$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk/finished"
+    run "$T/src/install.sh" || fail "reinstall failed"
+    [ "$(setups)" = 2 ] || fail "a finished setup ran again"
+}
+
+test_install_keeps_existing_kakaotalk() { # Installed before setup.pending existed.
+    prepare_install
+    mkdir -p "$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk"
+    echo exe > "$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
+    echo old > "$HOME/.cache/kakaotalk-linux/KakaoTalk_Setup.exe" # v0.3.2 left this after a good install.
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed"; }
+    [ "$(setups)" = 0 ] || fail "setup ran over a working KakaoTalk"
+}
+
+test_install_finds_many_fonts() {
+    prepare_install
+    stub fc-list <<< 'for i in {1..20000}; do echo "/fonts/$i.ttc: Noto Sans CJK KR" || exit 141; done'
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed"; }
+    hasnt "한글 글꼴이 없어요"
+}
+
+test_install_warns_without_fonts() {
+    prepare_install
+    stub fc-list <<< 'exit 0'
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed"; }
+    has "한글 글꼴이 없어요"
+}
+
+prepare_uninstall() { # data folder, prefix folder
+    mkdir -p "$1" "$2/drive_c" "$HOME/.local/bin" "$HOME/.local/share" "$HOME/.cache/kakaotalk-linux"
+    echo chat > "$2/drive_c/chat.db"
+    touch "$1/versions.env" "$HOME/.local/bin/kakaotalk"
+    [ "$1" = "$BASE" ] || ln -s "$1" "$BASE"
+    [ "$2" = "$1/prefix" ] || ln -s "$2" "$BASE/prefix"
+}
+
+test_uninstall_plain() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    gone "$BASE"
+    gone "$HOME/.local/bin/kakaotalk"
+    gone "$HOME/.cache/kakaotalk-linux"
+    has "지웠어요."
+    hasnt "연결"
+}
+
+test_uninstall_cancel() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    run "$ROOT/uninstall.sh" <<< n || fail "uninstall failed"
+    has "$T/disk"
+    exists "$BASE/prefix/drive_c/chat.db"
+    exists "$HOME/.local/bin/kakaotalk"
+}
+
+test_uninstall_linked_data_confirmed() {
+    prepare_uninstall "$T/my disk" "$T/my disk/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    has "$T/my disk"
+    gone "$T/my disk"
+    gone "$BASE"
+    has "지웠어요."
+    hasnt "지우지 않았어요"
+}
+
+test_uninstall_linked_data_declined() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    touch "$T/disk/family-photo.jpg"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed" # No second answer means no.
+    has "family-photo.jpg"
+    exists "$T/disk/prefix/drive_c/chat.db"
+    exists "$T/disk/family-photo.jpg"
+    gone "$BASE"
+    has "지우지 않았어요"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_linked_prefix() {
+    prepare_uninstall "$BASE" "$T/prefix"
+    mkdir "$T/outside"
+    touch "$T/outside/file"
+    ln -s "$T/outside" "$T/prefix/drive_c/link"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    gone "$T/prefix"
+    gone "$BASE"
+    exists "$T/outside/file"
+    hasnt "지우지 않았어요"
+}
+
+test_uninstall_linked_data_and_prefix() {
+    prepare_uninstall "$T/disk" "$T/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn\ny' || fail "uninstall failed"
+    exists "$T/prefix/drive_c/chat.db"
+    gone "$T/disk"
+    has "  $T/prefix"
+}
+
+test_uninstall_prefix_linked_inside_data() { # Goes with the data folder, so there is nothing to ask.
+    prepare_uninstall "$BASE" "$BASE/real-prefix"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    gone "$BASE"
+    hasnt "연결"
+}
+
+test_uninstall_never_empties_home() {
+    prepare_uninstall "$BASE" "$HOME"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    exists "$HOME/drive_c/chat.db"
+    has "  $HOME"
+}
+
+test_uninstall_missing_target() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    mv "$T/disk" "$T/unmounted"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    gone "$BASE"
+    has "지우지 않았어요"
+    has "  $T/disk"
+}
+
+test_uninstall_linked_cache() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rmdir "$HOME/.cache/kakaotalk-linux"
+    mkdir "$T/cache"
+    ln -s "$T/cache" "$HOME/.cache/kakaotalk-linux"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    exists "$T/cache"
+    has "내려받은 설치 파일은 $T/cache"
+}
+
+for name in $(compgen -A function test_); do
+    # Not "if (...)": that would turn off set -e inside the test.
+    set +e
+    (set -e; setup "$name"; "$name")
+    status=$?
+    set -e
+    if [ "$status" = 0 ]; then echo "ok   $name"; else echo "FAIL $name"; FAILED=1; fi
+done
+exit "$FAILED"

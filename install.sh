@@ -41,7 +41,8 @@ done
   Fedora: sudo dnf install glibc.i686
   Ubuntu/Debian: sudo dpkg --add-architecture i386 && sudo apt update && sudo apt install libc6:i386
   Arch: multilib 저장소를 켜고 sudo pacman -S lib32-glibc"
-fc-list :lang=ko 2>/dev/null | grep -q . || printf '주의: 한글 글꼴이 없어요. Noto Sans CJK 글꼴 설치를 권해요.\n'
+# Not a pipe into grep -q: with pipefail, a long list kills fc-list with SIGPIPE and reads as no fonts.
+[ -n "$(fc-list :lang=ko 2>/dev/null)" ] || printf '주의: 한글 글꼴이 없어요. Noto Sans CJK 글꼴 설치를 권해요.\n'
 
 if [ -x "$BASE/kakaotalk-helper" ] && KAKAO_PREFIX="$BASE/prefix" "$BASE/kakaotalk-helper" running; then
     die "카카오톡을 먼저 종료한 뒤 다시 실행해 주세요."
@@ -92,18 +93,22 @@ install -m 0755 "$ASSETS/riched20.dll" "$BASE/$PROTON_DIR/files/lib/wine/x86_64-
 install -m 0755 "$SRC/kakaotalk" "$BIN/kakaotalk"
 
 APP="$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
-if [ ! -f "$APP" ]; then
+# The setup can write KakaoTalk.exe and still fail, so the file alone does not prove a finished setup.
+SETUP_PENDING="$BASE/setup.pending"
+if [ ! -f "$APP" ] || [ -e "$SETUP_PENDING" ]; then
     say "카카오 공식 설치 파일 받기"
     # Kakao publishes no checksum and updates this file in place, so never reuse an earlier copy.
     rm -f -- "$CACHE/KakaoTalk_Setup.exe"
     fetch "$SETUP_URL" "$CACHE/KakaoTalk_Setup.exe" ""
     say "카카오톡 설치 (처음에는 실행 환경도 받아서 몇 분 걸려요)"
+    : > "$SETUP_PENDING"
     # winemenubuilder would add Wine's own menu entries and desktop shortcuts.
     WINEDLLOVERRIDES="winemenubuilder.exe=d" WINEPREFIX="$BASE/prefix" GAMEID=umu-kakaotalk STORE=none \
         PROTONPATH="$BASE/$PROTON_DIR" PROTON_USE_XALIA=0 \
         python3 -I "$BASE/umu/umu-run" "$CACHE/KakaoTalk_Setup.exe" /S ||
         die "카카오톡 설치에 실패했어요. 위에 나온 메시지를 확인해 주세요."
     [ -f "$APP" ] || die "카카오톡 설치에 실패했어요."
+    rm -f -- "$SETUP_PENDING"
     rm -f -- "$CACHE/KakaoTalk_Setup.exe"
 fi
 
