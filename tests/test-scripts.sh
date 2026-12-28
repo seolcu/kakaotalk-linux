@@ -1,0 +1,420 @@
+#!/usr/bin/env bash
+# Runs install.sh and uninstall.sh in throwaway home folders, with downloads and Proton stubbed out.
+# Usage: tests/test-scripts.sh. Needs no network and never touches the real home folder.
+set -Eeuo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'chmod -R u+rwX "$TMP"; rm -rf -- "$TMP"' EXIT
+[ "$(id -u)" != 0 ] || { echo "Run as a normal user: root ignores the permissions these tests set."; exit 1; }
+FAILED=0
+
+fail() { printf '    %s\n' "$1"; exit 1; }
+has() { grep -qF -- "$1" "$OUT" || { cat "$OUT"; fail "expected in output: $1"; }; }
+hasnt() { ! grep -qF -- "$1" "$OUT" || { cat "$OUT"; fail "unexpected in output: $1"; }; }
+exists() { [ -e "$1" ] || fail "should still exist: $1"; }
+gone() { [ ! -e "$1" ] && [ ! -L "$1" ] || fail "should be gone: $1"; }
+
+stub() { # name, body on stdin
+    { printf '#!/usr/bin/env bash\n'; cat; } > "$STUBS/$1"
+    chmod +x "$STUBS/$1"
+}
+
+run() { # script, answers on stdin
+    env -i HOME="$HOME" PATH="$STUBS:/usr/bin:/bin" LC_ALL=C.UTF-8 STUB_LOG="$LOG" SETUP_FAILS="${SETUP_FAILS:-}" \
+        CURL_FAILS="${CURL_FAILS:-}" KAKAOTALK_LINUX_ASSETS="$T/assets" bash "$1" > "$OUT" 2>&1
+}
+
+setup() {
+    T="$TMP/$1" OUT="$TMP/$1/out" LOG="$TMP/$1/log" STUBS="$TMP/$1/stubs"
+    export HOME="$T/home folder"
+    BASE="$HOME/.local/share/kakaotalk-linux"
+    mkdir -p "$HOME" "$STUBS" "$T/src" "$T/assets"
+    : > "$LOG"
+
+    stub uname <<< 'echo x86_64'
+    stub id <<< 'echo 1000'
+    stub fc-list <<< 'echo "/fonts/ko.ttc: Noto Sans CJK KR"'
+    stub gdbus <<< 'echo true'
+    stub curl << 'STUB'
+[ -z "$CURL_FAILS" ] || exit 22
+echo curl >> "$STUB_LOG"
+while [ "$1" != -o ]; do shift; done
+echo setup > "$2"
+STUB
+    # Stands in for umu-run running Kakao's setup, which writes the program before it is finished.
+    stub python3 << 'STUB'
+echo setup >> "$STUB_LOG"
+app="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk"
+mkdir -p "$app"
+echo exe > "$app/KakaoTalk.exe"
+[ -z "$SETUP_FAILS" ] || exit 1
+echo done > "$app/finished"
+STUB
+}
+
+prepare_install() {
+    local asset proton=GE-Test umu
+    cp -R "$ROOT/fonts" "$ROOT/kakaotalk" "$ROOT/kakaotalk.desktop" "$T/src/"
+    # The 32-bit loader check uses an absolute path, which a test machine may lack.
+    sed 's|/lib/ld-linux.so.2|/bin/sh|' "$ROOT/install.sh" > "$T/src/install.sh"
+    for asset in kakao-ctl.exe comdlg32.dll win32u.so winex11.so riched20.dll; do echo x > "$T/assets/$asset"; done
+    printf '#!/bin/sh\n[ "$1" != running ]\n' > "$T/assets/kakaotalk-helper"
+    umu="$HOME/.cache/kakaotalk-linux/umu-1.tar"
+    mkdir -p "$BASE/$proton/files/lib/wine/"{x86_64-unix,x86_64-windows} "${umu%/*}" "$T/umu"
+    touch "$BASE/$proton/proton" "$T/umu/umu-run"
+    tar cf "$umu" -C "$T" umu
+    cat > "$T/src/versions.env" <<ENV
+UMU_VERSION=1
+UMU_SHA256=$(sha256sum "$umu" | cut -d' ' -f1)
+PROTON_DIR=$proton
+PROTON_TAG=$proton
+PROTON_SHA256=none
+ENV
+}
+
+setups() { grep -c '^setup$' "$LOG" || true; }
+
+test_install_retries_failed_setup() {
+    prepare_install
+    ! SETUP_FAILS=1 run "$T/src/install.sh" || fail "install passed though the setup failed"
+    has "카카오톡 설치에 실패했어요"
+    exists "$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
+    # A retry that cannot even download the setup must not make the next one skip it.
+    ! CURL_FAILS=1 run "$T/src/install.sh" || fail "install passed though the download failed"
+    run "$T/src/install.sh" || { cat "$OUT"; fail "retry failed"; }
+    has "설치 완료"
+    [ "$(setups)" = 2 ] || fail "setup ran $(setups) times, not 2"
+    exists "$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk/finished"
+    run "$T/src/install.sh" || fail "reinstall failed"
+    [ "$(setups)" = 2 ] || fail "a finished setup ran again"
+}
+
+test_install_keeps_existing_kakaotalk() { # Installed before setup.pending existed.
+    prepare_install
+    mkdir -p "$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk"
+    echo exe > "$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
+    echo old > "$HOME/.cache/kakaotalk-linux/KakaoTalk_Setup.exe" # v0.3.2 left this after a good install.
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed"; }
+    [ "$(setups)" = 0 ] || fail "setup ran over a working KakaoTalk"
+}
+
+test_install_finds_many_fonts() {
+    prepare_install
+    stub fc-list <<< 'for i in {1..20000}; do echo "/fonts/$i.ttc: Noto Sans CJK KR" || exit 141; done'
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed"; }
+    hasnt "한글 글꼴이 없어요"
+}
+
+test_install_warns_without_fonts() {
+    prepare_install
+    stub fc-list <<< 'exit 0'
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed"; }
+    has "한글 글꼴이 없어요"
+}
+
+prepare_uninstall() { # data folder, prefix folder
+    mkdir -p "$1" "$2/drive_c" "$HOME/.local/bin" "$HOME/.local/share" "$HOME/.cache/kakaotalk-linux"
+    echo chat > "$2/drive_c/chat.db"
+    touch "$1/versions.env" "$HOME/.local/bin/kakaotalk"
+    [ "$1" = "$BASE" ] || ln -s "$1" "$BASE"
+    [ "$2" = "$1/prefix" ] || ln -s "$2" "$BASE/prefix"
+}
+
+test_uninstall_plain() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    gone "$BASE"
+    gone "$HOME/.local/bin/kakaotalk"
+    gone "$HOME/.cache/kakaotalk-linux"
+    has "지웠어요."
+    hasnt "연결"
+}
+
+test_uninstall_cancel() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    run "$ROOT/uninstall.sh" <<< n || fail "uninstall failed"
+    has "$T/disk"
+    exists "$BASE/prefix/drive_c/chat.db"
+    exists "$HOME/.local/bin/kakaotalk"
+}
+
+test_uninstall_linked_data_confirmed() {
+    prepare_uninstall "$T/my disk" "$T/my disk/prefix"
+    touch "$T/my disk/.hidden"
+    stub find <<< 'exit 127' # Not installed everywhere, such as in a minimal openSUSE.
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    has "$T/my disk"
+    gone "$T/my disk"
+    gone "$BASE"
+    has "지웠어요."
+    hasnt "아래 위치"
+}
+
+test_uninstall_linked_data_declined() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    touch "$T/disk/family-photo.jpg"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed" # No second answer means no.
+    has "family-photo.jpg"
+    exists "$T/disk/prefix/drive_c/chat.db"
+    exists "$T/disk/family-photo.jpg"
+    gone "$BASE"
+    has "$T/disk (지우지 않았어요)"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_linked_prefix() {
+    prepare_uninstall "$BASE" "$T/prefix"
+    mkdir "$T/outside"
+    touch "$T/outside/file"
+    ln -s "$T/outside" "$T/prefix/drive_c/link"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    gone "$T/prefix"
+    gone "$BASE"
+    exists "$T/outside/file"
+    hasnt "아래 위치"
+}
+
+test_uninstall_linked_data_and_prefix() {
+    prepare_uninstall "$T/disk" "$T/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn\ny' || fail "uninstall failed"
+    exists "$T/prefix/drive_c/chat.db"
+    gone "$T/disk"
+    has "  $T/prefix"
+}
+
+test_uninstall_prefix_linked_inside_data() { # Goes with the data folder, so there is nothing to ask.
+    prepare_uninstall "$BASE" "$BASE/real-prefix"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    gone "$BASE"
+    hasnt "연결"
+}
+
+test_uninstall_never_empties_home() {
+    prepare_uninstall "$BASE" "$HOME"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    exists "$HOME/drive_c/chat.db"
+    has "  $HOME (다른 데이터도 있는 폴더라서 지우지 않았어요)"
+}
+
+test_uninstall_missing_target() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    mv "$T/disk" "$T/unmounted"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    gone "$BASE"
+    has "$T/disk (찾을 수 없어서 확인하지 못했어요)"
+}
+
+test_uninstall_linked_cache() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rmdir "$HOME/.cache/kakaotalk-linux"
+    mkdir "$T/cache"
+    touch "$T/cache/umu-1.tar"
+    ln -s "$T/cache" "$HOME/.cache/kakaotalk-linux"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    exists "$T/cache"
+    has "내려받은 설치 파일은 $T/cache"
+}
+
+test_uninstall_goes_on_after_delete_error() { # Such as lost+found at the root of a drive.
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    mkdir "$T/disk/lost+found"
+    touch "$T/disk/lost+found/entry"
+    chmod 500 "$T/disk/lost+found"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
+    gone "$T/disk/prefix"
+    gone "$BASE"
+    gone "$HOME/.local/bin/kakaotalk"
+    gone "$HOME/.cache/kakaotalk-linux"
+    exists "$T/disk/lost+found/entry"
+    has "$T/disk (일부를 지우지 못했어요)"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_goes_on_after_plain_delete_error() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    chmod 500 "$BASE/prefix/drive_c"
+    ! run "$ROOT/uninstall.sh" <<< y || fail "exit code hides the error"
+    gone "$HOME/.local/bin/kakaotalk"
+    exists "$BASE/prefix/drive_c/chat.db"
+    has "$BASE (지우지 못했어요)"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_unreadable_target() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    chmod 000 "$T/disk"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
+    chmod 700 "$T/disk"
+    exists "$T/disk/prefix/drive_c/chat.db"
+    gone "$HOME/.local/bin/kakaotalk"
+    has "$T/disk (읽을 수 없어서 확인하지 못했어요)"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_without_answer() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    run "$ROOT/uninstall.sh" < /dev/null || fail "no answer should mean no, not an error"
+    exists "$BASE/prefix/drive_c/chat.db"
+    exists "$HOME/.local/bin/kakaotalk"
+}
+
+test_uninstall_prefix_linked_around_data() {
+    prepare_uninstall "$T/outer/inner" "$T/outer"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    gone "$T/outer"
+    has "지웠어요."
+    hasnt "아래 위치"
+}
+
+# Ubuntu 26.04 has the realpath from uutils, which fails for links that loop. GNU prints the path.
+stub_uutils_realpath() {
+    stub realpath << 'STUB'
+path="${*: -1}"
+if [ -L "$path" ] && [ ! -e "$path" ]; then
+    echo "realpath: $path: Too many levels of symbolic links" >&2
+    exit 1
+fi
+PATH=/usr/bin:/bin exec realpath "$@"
+STUB
+}
+
+test_uninstall_looping_links() {
+    stub_uutils_realpath
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rm -r "$BASE" "$HOME/.cache/kakaotalk-linux"
+    ln -s "$BASE" "$BASE"
+    ln -s "$HOME/.cache/kakaotalk-linux" "$HOME/.cache/kakaotalk-linux"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    gone "$BASE"
+    gone "$HOME/.cache/kakaotalk-linux"
+    has "지웠어요."
+    hasnt "연결"
+    hasnt "남아 있어요"
+}
+
+test_uninstall_missing_cache_target() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rmdir "$HOME/.cache/kakaotalk-linux"
+    ln -s "$T/nowhere" "$HOME/.cache/kakaotalk-linux"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    hasnt "내려받은 설치 파일"
+}
+
+test_uninstall_looping_cache_and_linked_data() {
+    stub_uutils_realpath
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    rmdir "$HOME/.cache/kakaotalk-linux"
+    ln -s other "$HOME/.cache/kakaotalk-linux"
+    ln -s kakaotalk-linux "$HOME/.cache/other"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    gone "$T/disk"
+    gone "$BASE"
+    gone "$HOME/.local/bin/kakaotalk"
+    gone "$HOME/.cache/kakaotalk-linux"
+    has "지웠어요."
+}
+
+test_uninstall_looping_prefix() {
+    stub_uutils_realpath
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rm -r "$BASE/prefix"
+    ln -s prefix "$BASE/prefix"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    gone "$BASE"
+    has "지웠어요."
+}
+
+test_uninstall_relative_link_chain() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    mkdir "$T/real" "$T/links"
+    mv "$BASE" "$T/real/data"
+    ln -s "$T/real" "$T/links/dir"
+    ln -s dir/data/ "$T/links/data"
+    ln -s ../../../links/data "$BASE"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    has "$BASE -> $T/real/data"
+    gone "$T/real/data"
+    gone "$BASE"
+    has "지웠어요."
+}
+
+declined_is_kept() { # chat data folder
+    exists "$1/drive_c/chat.db"
+    gone "$HOME/.local/bin/kakaotalk"
+    has "(지우지 않았어요)"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_declined_inside_cache() {
+    prepare_uninstall "$HOME/.cache/kakaotalk-linux/data" "$HOME/.cache/kakaotalk-linux/data/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    declined_is_kept "$HOME/.cache/kakaotalk-linux/data/prefix"
+    has "$HOME/.cache/kakaotalk-linux (지우지 않은 폴더가 들어 있어서 남겨 뒀어요)"
+}
+
+test_uninstall_declined_is_cache() {
+    prepare_uninstall "$BASE" "$HOME/.cache/kakaotalk-linux"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    declined_is_kept "$HOME/.cache/kakaotalk-linux"
+    gone "$BASE"
+}
+
+test_uninstall_declined_around_cache() {
+    prepare_uninstall "$BASE" "$HOME/.cache"
+    touch "$HOME/.cache/kakaotalk-linux/file"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    declined_is_kept "$HOME/.cache"
+    exists "$HOME/.cache/kakaotalk-linux/file"
+}
+
+test_uninstall_declined_through_linked_cache_parent() { # The same folder under two names.
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    mv "$HOME/.cache" "$T/cache"
+    ln -s "$T/cache" "$HOME/.cache"
+    mv "$BASE/prefix" "$T/cache/kakaotalk-linux/prefix"
+    ln -s "$T/cache/kakaotalk-linux/prefix" "$BASE/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    declined_is_kept "$T/cache/kakaotalk-linux/prefix"
+}
+
+test_uninstall_declined_around_data() { # The second folder is part of the one already declined.
+    prepare_uninstall "$T/outer/inner" "$T/outer"
+    run "$ROOT/uninstall.sh" <<< $'y\nn\ny' || fail "uninstall failed"
+    declined_is_kept "$T/outer"
+    exists "$T/outer/inner/versions.env"
+}
+
+test_uninstall_deletes_no_folder_as_launcher() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rm "$HOME/.local/bin/kakaotalk"
+    mkdir "$HOME/.local/bin/kakaotalk"
+    touch "$HOME/.local/bin/kakaotalk/file"
+    ! run "$ROOT/uninstall.sh" <<< y || fail "exit code hides the error"
+    exists "$HOME/.local/bin/kakaotalk/file"
+}
+
+test_install_finishes_with_read_only_fcitx_config() {
+    prepare_install
+    stub fcitx5 <<< 'exit 0'
+    mkdir -p "$HOME/.config/fcitx5/conf"
+    printf 'Other=1' > "$HOME/.config/fcitx5/conf/xim.conf"
+    chmod 400 "$HOME/.config/fcitx5/conf/xim.conf"
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed"; }
+    has "fcitx5 설정을 바꾸지 못했어요"
+    has "설치 완료"
+    hasnt "다시 로그인하세요"
+    chmod 600 "$HOME/.config/fcitx5/conf/xim.conf"
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed"; }
+    has "다시 로그인하세요"
+    [ "$(cat "$HOME/.config/fcitx5/conf/xim.conf")" = $'Other=1\nUseOnTheSpot=True' ] || fail "wrong fcitx5 config"
+}
+
+for name in $(compgen -A function test_); do
+    # Not "if (...)": that would turn off set -e inside the test.
+    set +e
+    (set -e; setup "$name"; "$name")
+    status=$?
+    set -e
+    if [ "$status" = 0 ]; then echo "ok   $name"; else echo "FAIL $name"; FAILED=1; fi
+done
+exit "$FAILED"

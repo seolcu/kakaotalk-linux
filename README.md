@@ -67,7 +67,7 @@ context.properties = { module.raop = false }
 ./uninstall.sh
 ```
 
-이 PC의 대화 데이터도 함께 지워져요. 다른 앱도 쓸 수 있는 umu 실행 환경(`~/.local/share/umu`)과 위의 fcitx5 설정은 남겨 둬요.
+이 PC의 대화 데이터도 함께 지워져요. 데이터 폴더를 심볼릭 링크로 다른 곳에 옮겨 뒀다면 실제 위치를 보여 주고 지울지 따로 물어봐요. 다른 앱도 쓸 수 있는 umu 실행 환경(`~/.local/share/umu`)과 위의 fcitx5 설정은 남겨 둬요.
 
 ## 더 보기
 
