@@ -4,7 +4,8 @@
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
-trap 'rm -rf -- "$TMP"' EXIT
+trap 'chmod -R u+rwX "$TMP"; rm -rf -- "$TMP"' EXIT
+[ "$(id -u)" != 0 ] || { echo "Run as a normal user: root ignores the permissions these tests set."; exit 1; }
 FAILED=0
 
 fail() { printf '    %s\n' "$1"; exit 1; }
@@ -144,7 +145,7 @@ test_uninstall_linked_data_confirmed() {
     gone "$T/my disk"
     gone "$BASE"
     has "지웠어요."
-    hasnt "지우지 않았어요"
+    hasnt "아래 위치"
 }
 
 test_uninstall_linked_data_declined() {
@@ -155,7 +156,7 @@ test_uninstall_linked_data_declined() {
     exists "$T/disk/prefix/drive_c/chat.db"
     exists "$T/disk/family-photo.jpg"
     gone "$BASE"
-    has "지우지 않았어요"
+    has "$T/disk (지우지 않았어요)"
     ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
 }
 
@@ -168,7 +169,7 @@ test_uninstall_linked_prefix() {
     gone "$T/prefix"
     gone "$BASE"
     exists "$T/outside/file"
-    hasnt "지우지 않았어요"
+    hasnt "아래 위치"
 }
 
 test_uninstall_linked_data_and_prefix() {
@@ -190,7 +191,7 @@ test_uninstall_never_empties_home() {
     prepare_uninstall "$BASE" "$HOME"
     run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
     exists "$HOME/drive_c/chat.db"
-    has "  $HOME"
+    has "  $HOME (다른 데이터도 있는 폴더라서 지우지 않았어요)"
 }
 
 test_uninstall_missing_target() {
@@ -198,18 +199,90 @@ test_uninstall_missing_target() {
     mv "$T/disk" "$T/unmounted"
     run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
     gone "$BASE"
-    has "지우지 않았어요"
-    has "  $T/disk"
+    has "$T/disk (찾을 수 없어서 확인하지 못했어요)"
 }
 
 test_uninstall_linked_cache() {
     prepare_uninstall "$BASE" "$BASE/prefix"
     rmdir "$HOME/.cache/kakaotalk-linux"
     mkdir "$T/cache"
+    touch "$T/cache/umu-1.tar"
     ln -s "$T/cache" "$HOME/.cache/kakaotalk-linux"
     run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
     exists "$T/cache"
     has "내려받은 설치 파일은 $T/cache"
+}
+
+test_uninstall_goes_on_after_delete_error() { # Such as lost+found at the root of a drive.
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    mkdir "$T/disk/lost+found"
+    touch "$T/disk/lost+found/entry"
+    chmod 500 "$T/disk/lost+found"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
+    gone "$T/disk/prefix"
+    gone "$BASE"
+    gone "$HOME/.local/bin/kakaotalk"
+    gone "$HOME/.cache/kakaotalk-linux"
+    exists "$T/disk/lost+found/entry"
+    has "$T/disk (일부를 지우지 못했어요)"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_goes_on_after_plain_delete_error() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    chmod 500 "$BASE/prefix/drive_c"
+    ! run "$ROOT/uninstall.sh" <<< y || fail "exit code hides the error"
+    gone "$HOME/.local/bin/kakaotalk"
+    exists "$BASE/prefix/drive_c/chat.db"
+    has "$BASE (지우지 못했어요)"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_unreadable_target() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    chmod 000 "$T/disk"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
+    chmod 700 "$T/disk"
+    exists "$T/disk/prefix/drive_c/chat.db"
+    gone "$HOME/.local/bin/kakaotalk"
+    has "$T/disk (읽을 수 없어서 확인하지 못했어요)"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_without_answer() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    run "$ROOT/uninstall.sh" < /dev/null || fail "no answer should mean no, not an error"
+    exists "$BASE/prefix/drive_c/chat.db"
+    exists "$HOME/.local/bin/kakaotalk"
+}
+
+test_uninstall_prefix_linked_around_data() {
+    prepare_uninstall "$T/outer/inner" "$T/outer"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    gone "$T/outer"
+    has "지웠어요."
+    hasnt "아래 위치"
+}
+
+test_uninstall_looping_links() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rm -r "$BASE" "$HOME/.cache/kakaotalk-linux"
+    ln -s "$BASE" "$BASE"
+    ln -s "$HOME/.cache/kakaotalk-linux" "$HOME/.cache/kakaotalk-linux"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    gone "$BASE"
+    gone "$HOME/.cache/kakaotalk-linux"
+    has "지웠어요."
+    hasnt "연결"
+    hasnt "남아 있어요"
+}
+
+test_uninstall_missing_cache_target() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rmdir "$HOME/.cache/kakaotalk-linux"
+    ln -s "$T/nowhere" "$HOME/.cache/kakaotalk-linux"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    hasnt "내려받은 설치 파일"
 }
 
 for name in $(compgen -A function test_); do
