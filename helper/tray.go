@@ -264,15 +264,18 @@ func runTray() error {
 		return err
 	}
 
-	registered := false
+	// The unique name of the watcher that has our item. A panel that restarts between two polls keeps
+	// the well-known name but forgets the item, so checking that the name exists is not enough.
+	registered := ""
 	bus := conn.BusObject()
 	for {
-		var hasWatcher bool
-		bus.Call("org.freedesktop.DBus.NameHasOwner", 0, watcherName).Store(&hasWatcher)
-		if hasWatcher && !registered {
-			registered = conn.Object(watcherName, watcherPath).Call(watcherName+".RegisterStatusNotifierItem", 0, itemName).Err == nil
-		} else if !hasWatcher {
-			registered = false
+		var owner string
+		bus.Call("org.freedesktop.DBus.GetNameOwner", 0, watcherName).Store(&owner)
+		if owner != registered {
+			registered = ""
+			if owner != "" && conn.Object(owner, watcherPath).Call(watcherName+".RegisterStatusNotifierItem", 0, itemName).Err == nil {
+				registered = owner
+			}
 		}
 		running := kakaoRunning()
 		state.Lock()
