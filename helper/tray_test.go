@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -42,59 +44,109 @@ func startSessionBus(t *testing.T) {
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", strings.TrimSpace(address))
 }
 
-func startWatcher(t *testing.T) (*dbus.Conn, fakeWatcher) {
+func connectBus(t *testing.T) *dbus.Conn {
 	t.Helper()
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	watcher := make(fakeWatcher, 16)
-	if err := conn.Export(watcher, watcherPath, watcherName); err != nil {
-		t.Fatal(err)
-	}
+	return conn
+}
+
+func ownWatcherName(t *testing.T, conn *dbus.Conn) {
+	t.Helper()
 	reply, err := conn.RequestName(watcherName, dbus.NameFlagDoNotQueue)
 	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
 		t.Fatalf("RequestName = %v, %v", reply, err)
 	}
-	return conn, watcher
+}
+
+func exportWatcher(t *testing.T, conn *dbus.Conn) fakeWatcher {
+	t.Helper()
+	watcher := make(fakeWatcher, 16)
+	if err := conn.Export(watcher, watcherPath, watcherName); err != nil {
+		t.Fatal(err)
+	}
+	return watcher
+}
+
+func startTray(t *testing.T) <-chan error {
+	t.Helper()
+	// No process has this prefix, so a KakaoTalk running on this PC does not matter.
+	t.Setenv("KAKAO_PREFIX", t.TempDir())
+	done := make(chan error, 1)
+	go func() { done <- runTray() }()
+	return done
+}
+
+func waitRegistered(t *testing.T, watcher fakeWatcher, done <-chan error) {
+	t.Helper()
+	want := fmt.Sprintf("org.kde.StatusNotifierItem-%d-1", os.Getpid())
+	select {
+	case item := <-watcher:
+		if item != want {
+			t.Fatalf("registered %q, want %q", item, want)
+		}
+	case err := <-done:
+		t.Fatalf("runTray returned early: %v", err)
+	case <-time.After(8 * time.Second):
+		t.Fatal("the tray did not register with the watcher")
+	}
+}
+
+// expectNoMore outlasts one poll, which must not register the item again.
+func expectNoMore(t *testing.T, watcher fakeWatcher) {
+	t.Helper()
+	select {
+	case <-watcher:
+		t.Error("registered twice with the same watcher")
+	case <-time.After(3500 * time.Millisecond):
+	}
 }
 
 // A panel that restarts between two polls loses its items, although the watcher name never looks gone.
 func TestTrayRegistersAgainAfterQuickWatcherRestart(t *testing.T) {
 	startSessionBus(t)
-	// No process has this prefix, so a KakaoTalk running on this PC does not matter.
-	t.Setenv("KAKAO_PREFIX", t.TempDir())
-
-	conn, watcher := startWatcher(t)
-	done := make(chan error, 1)
-	go func() { done <- runTray() }()
-	var item string
-	select {
-	case item = <-watcher:
-	case err := <-done:
-		t.Fatalf("runTray returned early: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the tray never registered")
-	}
+	conn := connectBus(t)
+	watcher := exportWatcher(t, conn)
+	ownWatcherName(t, conn)
+	done := startTray(t)
+	waitRegistered(t, watcher, done)
 
 	conn.Close()
-	_, watcher = startWatcher(t)
-	select {
-	case again := <-watcher:
-		if again != item {
-			t.Errorf("registered %q again, want %q", again, item)
-		}
-	case err := <-done:
-		t.Fatalf("runTray returned early: %v", err)
-	case <-time.After(8 * time.Second):
-		t.Fatal("the tray did not register with the restarted watcher")
-	}
+	conn = connectBus(t)
+	watcher = exportWatcher(t, conn)
+	ownWatcherName(t, conn)
+	waitRegistered(t, watcher, done)
+	expectNoMore(t, watcher)
+}
 
-	// The same watcher must not get the item on every poll.
-	select {
-	case <-watcher:
-		t.Error("registered twice with the same watcher")
-	case <-time.After(4 * time.Second):
+// Waybar reloads its settings without reconnecting, so the watcher keeps its unique name.
+func TestTrayRegistersAgainWhenWatcherRetakesName(t *testing.T) {
+	startSessionBus(t)
+	conn := connectBus(t)
+	watcher := exportWatcher(t, conn)
+	ownWatcherName(t, conn)
+	done := startTray(t)
+	waitRegistered(t, watcher, done)
+
+	if _, err := conn.ReleaseName(watcherName); err != nil {
+		t.Fatal(err)
 	}
+	ownWatcherName(t, conn)
+	waitRegistered(t, watcher, done)
+	expectNoMore(t, watcher)
+}
+
+// A watcher can own the name before its object answers, and no further signal follows.
+func TestTrayRetriesUntilWatcherIsReady(t *testing.T) {
+	startSessionBus(t)
+	conn := connectBus(t)
+	ownWatcherName(t, conn)
+	done := startTray(t)
+	time.Sleep(time.Second)
+	watcher := exportWatcher(t, conn)
+	waitRegistered(t, watcher, done)
+	expectNoMore(t, watcher)
 }
