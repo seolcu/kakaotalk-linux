@@ -42,16 +42,61 @@ is_missing() { # path
     return 1
 }
 
+# A bind mount shows one folder at several paths, and neither the text of a path nor its .. tells. So this sets
+# PLACES to where in its file system a folder is, followed by the same for everything mounted inside it.
+# PLACES stays empty for a folder that cannot be opened.
+find_places() { # folder
+    local folder mount id device root point key value
+    PLACES=()
+    # The dot keeps $(...) from dropping newlines at the end of the name.
+    folder="$(CDPATH='' cd -P -- "${1:-/}" 2>/dev/null && pwd -P && echo .)" || return 0
+    folder="${folder%$'\n.'}"
+    mount="$({ while read -r key value; do [ "$key" != mnt_id: ] || echo "$value"; done; } \
+        2>/dev/null 3< "$folder" < /proc/self/fdinfo/3)" || return 0
+    [ -n "$mount" ] || return 0
+    while read -r id _ device root point _; do
+        # Special characters are written as \040. printf wants \0040.
+        printf -v root %b "${root//\\/\\0}"
+        printf -v point %b "${point//\\/\\0}"
+        if [ "$id" = "$mount" ]; then
+            PLACES=("$device:${root%/}${folder#"${point%/}"}" "${PLACES[@]}")
+        elif is_inside "$point" "$folder"; then
+            PLACES+=("$device:${root%/}")
+        fi
+    done < /proc/self/mountinfo
+}
+
+# Whether deleting one folder would delete anything in the other, even through a mount inside either.
+shares_files() { # folder folder
+    local one other places
+    find_places "$1"
+    places=("${PLACES[@]}")
+    find_places "$2"
+    for one in "${places[@]}"; do
+        for other in "${PLACES[@]}"; do
+            if is_inside "$one" "$other" || is_inside "$other" "$one"; then return 0; fi
+        done
+    done
+    return 1
+}
+
 # Whether a path is the folder or inside it, told by the files themselves. Comparing text alone misses when
 # $(...) has dropped a newline at the end of a name, so this only ever adds protection to is_inside.
 is_under() { # path folder
-    local place="$1"
+    local place="$1" start other
     [ ! "$place" -ef "$2" ] || return 0
     [ -d "$place" ] || place="${place%/*}"
+    find_places "$place"
+    start="${PLACES[0]:-}"
     while [ -e "$place" ]; do
         [ ! "$place" -ef "$2" ] || return 0
         if [ "$place" -ef "$place/.." ]; then break; fi # The root.
         place="$place/.."
+    done
+    [ -n "$start" ] || return 1
+    find_places "$2"
+    for other in "${PLACES[@]}"; do
+        if is_inside "$start" "$other"; then return 0; fi
     done
     return 1
 }
@@ -129,7 +174,8 @@ remove() { # rm-options path
         fi
     done
     for kept in "${KEPT[@]}"; do
-        if is_inside "$kept" "$place" || { [ ! -L "$1" ] && is_under "$kept" "$1"; }; then
+        if is_inside "$kept" "$place" ||
+            { [ ! -L "$1" ] && { is_under "$kept" "$1" || shares_files "$kept" "$1"; }; }; then
             left "$1" "지우지 않은 폴더가 들어 있어서 남겨 뒀어요"
             return
         fi
@@ -142,6 +188,8 @@ remove() { # rm-options path
     rm "$options" -- "$1" || { left "$1" "지우지 못했어요"; STATUS=1; }
 }
 
+NO_DATA=
+if is_missing "$BASE"; then NO_DATA=1; fi
 EMPTIED=/dev/null
 for real in "${REALS[@]}"; do
     if is_inside "$real" "$EMPTIED"; then continue; fi # Went with the folder around it.
@@ -177,6 +225,13 @@ for real in "${REALS[@]}"; do
         keep "$real" "확인하지 못한 폴더로 가는 링크가 들어 있어서 남겨 뒀어요"
         continue
     fi
+    # Not asked about, because a yes would also delete the folder kept just now.
+    for kept in "${KEPT[@]}"; do
+        if shares_files "$kept" "$real"; then
+            keep "$real" "지우지 않은 폴더가 들어 있어서 남겨 뒀어요"
+            continue 2
+        fi
+    done
     printf '\n%s 안에 있는 항목:\n%s\n' "$real" "$entries"
     read -r -p "이 폴더의 내용을 모두 지울까요? 카카오톡과 관계없는 파일이 있다면 함께 지워져요. [y/N] " answer || answer=
     if [ "$answer" = y ] || [ "$answer" = Y ]; then
@@ -193,6 +248,7 @@ for real in "${REALS[@]}"; do
     fi
 done
 
+LINKED_LEFT="${#LEFT[@]}"
 CACHE_REAL=
 [ ! -L "$CACHE" ] || CACHE_REAL="$(resolve "$CACHE")" || CACHE_REAL=
 if [ -n "$UNVERIFIED" ]; then
@@ -206,10 +262,17 @@ remove -f "$DATA/applications/kakaotalk.desktop"
 remove -f "$DATA/icons/hicolor/256x256/apps/kakaotalk.png"
 
 if [ "${#LEFT[@]}" = 0 ]; then
-    echo "지웠어요."
+    if [ -n "$NO_DATA" ]; then echo "실행 파일과 메뉴 항목은 남아 있지 않아요."; else echo "지웠어요."; fi
 else
     printf '\n아래 위치를 뺀 나머지는 지웠어요. 대화 데이터가 남아 있을 수 있으니 확인하고 직접 지워 주세요.\n'
     printf '  %s\n' "${LEFT[@]}"
+    if [ "$LINKED_LEFT" != 0 ] && is_missing "$BASE"; then
+        echo "이 위치로 가는 링크는 지웠으니, 다시 실행해도 여기 남은 데이터는 찾지 못해요. 위치를 적어 두세요."
+    fi
+fi
+# An earlier run deletes the link to a folder that it leaves, so there may still be data somewhere.
+if [ -n "$NO_DATA" ]; then
+    echo "$BASE 폴더가 없어서 지울 대화 데이터를 찾지 못했어요. 전에 다른 위치에 남긴 데이터가 있다면 그대로 있어요."
 fi
 # Only downloads, so not worth a question. An empty or missing folder is not worth a mention either.
 if [ -n "$CACHE_REAL" ] && ! is_missing "$CACHE_REAL" && { [ -d "$CACHE_REAL" ] || [ ! -e "$CACHE_REAL" ]; } \
