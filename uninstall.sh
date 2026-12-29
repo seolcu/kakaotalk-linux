@@ -44,11 +44,13 @@ is_missing() { # path
 
 # A bind mount shows one folder at several paths, and neither the text of a path nor its .. tells. So this sets
 # PLACES to where in its file system a folder is, followed by the same for everything mounted inside it.
-# PLACES stays empty for a folder that cannot be opened. MOUNTED is set to the paths mounted inside the folder.
+# PLACES stays empty for a folder that cannot be opened. MOUNTED is set to the paths mounted inside the folder,
+# which may be single files, and MOUNTED_PLACES to where each of them is.
 find_places() { # folder
     local folder mount id device root point key value
     PLACES=()
     MOUNTED=()
+    MOUNTED_PLACES=()
     # The dot keeps $(...) from dropping newlines at the end of the name.
     folder="$(CDPATH='' cd -P -- "${1:-/}" 2>/dev/null && pwd -P && echo .)" || return 0
     folder="${folder%$'\n.'}"
@@ -64,7 +66,9 @@ find_places() { # folder
         elif is_inside "$point" "$folder"; then
             PLACES+=("$device:${root%/}")
             # A later mount can hide this one. Then it is not in the folder any more.
-            [ "$point" = "$folder" ] || is_missing "$point" || MOUNTED+=("$point")
+            if [ "$point" = "$folder" ] || is_missing "$point"; then continue; fi
+            MOUNTED+=("$point")
+            MOUNTED_PLACES+=("$device:${root%/}")
         fi
     done < /proc/self/mountinfo
 }
@@ -179,12 +183,21 @@ has_mounts() { # folder
 REFUSED=()
 is_around_home() { is_inside "$(resolve "$HOME")" "$1" || is_inside "$(resolve "$DATA")" "$1"; } # real path
 is_mounted_in_refused() { # folder, its real path
-    local refused point points
+    local refused place places i
+    find_places "$1"
+    places=("${PLACES[@]}")
     for refused in "${REFUSED[@]}"; do
         find_places "$refused"
-        points=("${MOUNTED[@]}")
-        for point in "${points[@]}"; do
-            if ! is_inside "$2" "$point" && shares_files "$point" "$1"; then return 0; fi
+        for i in "${!MOUNTED[@]}"; do
+            if is_inside "$2" "${MOUNTED[i]}"; then continue; fi
+            for place in "${places[@]}"; do
+                if is_inside "$place" "${MOUNTED_PLACES[i]}" || is_inside "${MOUNTED_PLACES[i]}" "$place"; then
+                    UNMOUNT_HELPS=1
+                    MOUNT_REASON="지우지 않은 폴더에 마운트돼 있어서 남겨 뒀어요: ${MOUNTED[i]}"
+                    STATUS=1
+                    return 0
+                fi
+            done
         done
     done
     return 1
@@ -262,8 +275,7 @@ remove() { # rm-options path
         return
     fi
     if [ ! -L "$1" ] && is_mounted_in_refused "$1" "$place"; then
-        UNMOUNT_HELPS=1
-        keep "$1" "지우지 않은 폴더에 마운트돼 있어서 남겨 뒀어요"
+        keep "$1" "$MOUNT_REASON"
         return
     fi
     rm "$options" -- "$1" || { left "$1" "지우지 못했어요"; STATUS=1; }
@@ -276,7 +288,7 @@ PREFIX_EMPTIED=
 PREFIX_WAS_EMPTY=
 # Known before anything is deleted, because the data folder may be the one that is refused.
 for real in "${REALS[@]}"; do
-    if is_around_home "$real"; then REFUSED+=("$real"); fi
+    if is_around_home "$real" || is_under "$HOME" "$real" || is_under "$DATA" "$real"; then REFUSED+=("$real"); fi
 done
 for real in "${REALS[@]}"; do
     if is_inside "$real" "$EMPTIED"; then continue; fi # Went with the folder around it.
@@ -326,11 +338,8 @@ for real in "${REALS[@]}"; do
     read -r -p "이 폴더의 내용을 모두 지울까요? 카카오톡과 관계없는 파일이 있다면 함께 지워져요. [y/N] " answer || answer=
     if [ "$answer" != y ] && [ "$answer" != Y ]; then
         keep "$real" "지우지 않았어요"
-    elif has_mounts "$real"; then
+    elif has_mounts "$real" || is_mounted_in_refused "$real" "$real"; then
         unverified "$real" "$MOUNT_REASON"
-    elif is_mounted_in_refused "$real" "$real"; then
-        UNMOUNT_HELPS=1
-        unverified "$real" "지우지 않은 폴더에 마운트돼 있어서 남겨 뒀어요"
     else
         EMPTIED="$real"
         if (shopt -s dotglob nullglob; rm -rf -- "${real:?}"/*); then
@@ -383,7 +392,12 @@ fi
 if [ "${LINKS[0]:-}" = "$BASE/prefix" ] && [ -L "$BASE/prefix" ] &&
     { [ -n "$PREFIX_EMPTIED" ] || { [ -n "$PREFIX_WAS_EMPTY" ] && [ ! -e "$BASE/prefix" ]; }; }; then
     # If the link cannot go, the empty folder must be there for the next run.
-    rm -f -- "$BASE/prefix" || { STATUS=1; mkdir -p -- "${REALS[0]}" || true; }
+    if ! rm -f -- "$BASE/prefix"; then
+        STATUS=1
+        if mkdir -p -- "${REALS[0]}"; then
+            echo "${REALS[0]} 에는 빈 폴더를 남겨 뒀어요. 데이터 폴더의 권한을 고치고 다시 실행해서 제거가 끝나면 지워도 돼요."
+        fi
+    fi
 fi
 # An earlier run deletes the link to a folder that it leaves, so there may still be data somewhere.
 if [ -n "$NO_DATA" ]; then
