@@ -23,7 +23,7 @@ stub() { # name, body on stdin
 run() { # script, answers on stdin
     env -i HOME="$HOME" PATH="$STUBS:/usr/bin:/bin" LC_ALL=C.UTF-8 STUB_LOG="$LOG" SETUP_FAILS="${SETUP_FAILS:-}" \
         CURL_FAILS="${CURL_FAILS:-}" XDG_DATA_HOME="${TEST_DATA_HOME:-}" XDG_CACHE_HOME="${TEST_CACHE_HOME:-}" \
-        KAKAOTALK_LINUX_ASSETS="$T/assets" "${MOUNT[@]}" bash "$1" > "$OUT" 2>&1
+        KAKAOTALK_LINUX_ASSETS="${TEST_ASSETS-$T/assets}" "${MOUNT[@]}" bash "$1" > "$OUT" 2>&1
 }
 
 MOUNT=()
@@ -862,6 +862,42 @@ test_uninstall_keeps_folder_mounted_in_linked_data() {
     gone "$T/disk"
 }
 
+# The prefix is deleted while the data folder stays, which must not leave a broken link that stops the next run.
+test_uninstall_finishes_after_unmount_with_linked_prefix() {
+    mounted "$HOME/Documents" "$BASE/docs"
+    touch "$HOME/Documents/file"
+    prepare_uninstall "$BASE" "$T/prefix"
+    mount_is_left "$HOME/Documents/file" "$BASE" $'y\ny'
+    gone "$T/prefix"
+}
+
+test_uninstall_finishes_after_unmount_with_linked_data_and_prefix() {
+    mounted "$HOME/Documents" "$T/disk/docs"
+    touch "$HOME/Documents/file"
+    prepare_uninstall "$T/disk" "$T/prefix"
+    mount_is_left "$HOME/Documents/file" "$T/disk" $'y\ny\ny'
+    gone "$T/prefix"
+    gone "$T/disk"
+}
+
+test_uninstall_finishes_after_unmount_with_prefix_in_cache() {
+    mounted "$HOME/Documents" "$BASE/docs"
+    touch "$HOME/Documents/file"
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rm -r "$BASE/prefix"
+    mkdir "$HOME/.cache/kakaotalk-linux/prefix"
+    ln -s "$HOME/.cache/kakaotalk-linux/prefix" "$BASE/prefix"
+    mount_is_left "$HOME/Documents/file" "$BASE" y
+}
+
+test_uninstall_keeps_link_to_empty_prefix() { # Perhaps where a drive goes.
+    mounted "$HOME/Documents" "$BASE/docs"
+    prepare_uninstall "$BASE" "$T/prefix"
+    rm -r "$T/prefix/drive_c"
+    ! run "$ROOT/uninstall.sh" <<< y || fail "exit code hides what is left"
+    [ -L "$BASE/prefix" ] || fail "prefix link should stay"
+}
+
 test_uninstall_keeps_data_mounted_in_prefix() { # A yes for the prefix is not yet one for the data folder.
     mounted "$T/disk" "$T/prefix/mnt"
     prepare_uninstall "$T/disk" "$T/prefix"
@@ -888,6 +924,8 @@ test_uninstall_declined_folder_with_unrelated_mount() { # A no for it must not k
     declined_is_kept "$T/prefix"
     exists "$HOME/Documents/file"
     gone "$BASE"
+    has "폴더째 지우면 마운트한 원래 폴더의 파일까지 지워져요"
+    hasnt "다시 실행해 주세요" # It would not find the folder.
 }
 
 test_uninstall_data_mounted_in_refused_home() {
@@ -1027,6 +1065,25 @@ test_install_explains_missing_prefix() {
     install_explains_broken_link "$BASE/prefix" "$T/prefix"
     run "$T/src/install.sh" || { cat "$OUT"; fail "install failed without the link"; }
     exists "$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk/finished"
+}
+
+test_uninstall_deletes_cache_made_by_install() { # Whatever names install.sh gives its downloads.
+    prepare_install
+    (cd "$T/assets" && sha256sum -- * > SHA256SUMS)
+    mv "$HOME/.cache/kakaotalk-linux/umu-1.tar" "$T/assets/umu-launcher-1-zipapp.tar"
+    stub curl << STUB
+file="$T/assets/\$(basename "\${*: -1}")"
+while [ "\$1" != -o ]; do shift; done
+if [ -f "\$file" ]; then cp "\$file" "\$2"; else echo setup > "\$2"; fi
+STUB
+    # The setup is deleted once it worked, so let it fail.
+    ! TEST_ASSETS='' SETUP_FAILS=1 run "$T/src/install.sh" || fail "install passed though the setup failed"
+    [ "$(setups)" = 1 ] || { cat "$OUT"; fail "install did not get to the setup"; }
+    [ "$(find "$HOME/.cache/kakaotalk-linux" -mindepth 1 -maxdepth 1 | wc -l)" = 3 ] || fail "expected 3 downloads"
+    run "$ROOT/uninstall.sh" <<< y || { cat "$OUT"; fail "uninstall failed"; }
+    gone "$HOME/.cache/kakaotalk-linux"
+    has "지웠어요."
+    hasnt "아래 위치"
 }
 
 test_reinstall_after_uninstall() {

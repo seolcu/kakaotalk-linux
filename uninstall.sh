@@ -140,10 +140,14 @@ fi
 LEFT=()
 STATUS=0
 MOUNTS_LEFT=
+UNMOUNT_HELPS= # Whether the next run could delete more without the mounts. Not so for a folder the user kept.
+LINKED_LEFT=
 left() { # path reason
     LEFT+=("$1 ($2)")
     find_places "$1"
-    [ "${#MOUNTED[@]}" = 0 ] || MOUNTS_LEFT=1
+    [ "${#MOUNTED[@]}" != 0 ] || return 0
+    MOUNTS_LEFT=1
+    [ -z "$LINKED_LEFT" ] || UNMOUNT_HELPS=1 # Not a linked folder, so the next run finds it again.
 }
 
 # Folders the user kept, or that could not be checked. Nothing below may delete them, or anything in them.
@@ -158,6 +162,7 @@ unverified() { UNVERIFIED=1; keep "$@"; } # path reason
 has_mounts() { # folder
     find_places "$1"
     [ "${#MOUNTED[@]}" != 0 ] || return 1
+    UNMOUNT_HELPS=1
     MOUNT_REASON="안에 마운트된 곳이 있어서 지우지 않았어요: ${MOUNTED[0]}"
     STATUS=1
 }
@@ -241,6 +246,7 @@ remove() { # rm-options path
         return
     fi
     if [ ! -L "$1" ] && is_mounted_in_refused "$1" "$place"; then
+        UNMOUNT_HELPS=1
         keep "$1" "지우지 않은 폴더에 마운트돼 있어서 남겨 뒀어요"
         return
     fi
@@ -250,6 +256,8 @@ remove() { # rm-options path
 NO_DATA=
 if is_missing "$BASE"; then NO_DATA=1; fi
 EMPTIED=/dev/null
+PREFIX_EMPTIED=
+PREFIX_WAS_EMPTY=
 for real in "${REALS[@]}"; do
     if is_inside "$real" "$EMPTIED"; then continue; fi # Went with the folder around it.
     if is_kept "$real"; then continue; fi # Kept with the folder around it.
@@ -267,7 +275,10 @@ for real in "${REALS[@]}"; do
         STATUS=1
         continue
     fi
-    [ -n "$entries" ] || continue
+    if [ -z "$entries" ]; then
+        [ "$real" != "${REALS[0]}" ] || PREFIX_WAS_EMPTY=1
+        continue
+    fi
     # Emptying it would take the home folder or other apps' data along.
     if is_inside "$(resolve "$HOME")" "$real" || is_inside "$(resolve "$DATA")" "$real"; then
         REFUSED+=("$real")
@@ -303,6 +314,7 @@ for real in "${REALS[@]}"; do
         if (shopt -s dotglob nullglob; rm -rf -- "${real:?}"/*); then
             # The folder may be a mount point, or its parent may not be writable. Empty is good enough.
             rmdir -- "$real" 2>/dev/null || true
+            [ "$real" != "${REALS[0]}" ] || PREFIX_EMPTIED=1
         else
             keep "$real" "일부를 지우지 못했어요"
             STATUS=1
@@ -336,8 +348,15 @@ else
     done
     if [ -n "$MOUNTS_LEFT" ]; then
         echo "남은 폴더 안에 마운트된 곳이 있어요. 폴더째 지우면 마운트한 원래 폴더의 파일까지 지워져요."
-        echo "먼저 마운트를 해제하고 다시 실행해 주세요. 마운트한 원래 폴더가 지울 폴더 밖에 있으면 그 파일은 남아요."
+        [ -z "$UNMOUNT_HELPS" ] || echo "먼저 마운트를 해제하고 다시 실행해 주세요. 마운트한 원래 폴더가 지울 폴더 밖에 있으면 그 파일은 남아요."
     fi
+fi
+# When the data folder stays, so does the prefix link in it. If the prefix was deleted above, the next run would
+# take the link for one to a folder that is not there now, and never finish. A folder that was already empty may
+# be where a drive goes, so then the link goes only if the folder is gone too, such as with the cache.
+if [ "${LINKS[0]:-}" = "$BASE/prefix" ] && [ -L "$BASE/prefix" ] &&
+    { [ -n "$PREFIX_EMPTIED" ] || { [ -n "$PREFIX_WAS_EMPTY" ] && [ ! -e "$BASE/prefix" ]; }; }; then
+    rm -f -- "$BASE/prefix" || STATUS=1
 fi
 # An earlier run deletes the link to a folder that it leaves, so there may still be data somewhere.
 if [ -n "$NO_DATA" ]; then
