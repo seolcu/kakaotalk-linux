@@ -200,7 +200,6 @@ test_uninstall_missing_target() {
     prepare_uninstall "$T/disk" "$T/disk/prefix"
     mv "$T/disk" "$T/unmounted"
     run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
-    gone "$BASE"
     has "$T/disk (찾을 수 없어서 확인하지 못했어요)"
 }
 
@@ -478,6 +477,129 @@ test_uninstall_target_name_ends_with_newline() {
     mv "$T/disk"$'\n' "$T/unmounted"
     ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
     exists "$T/disk/family-photo.jpg"
+}
+
+# ~/.cache is linked to a folder whose name ends with a newline, and the chat data is in there.
+declined_in_newline_cache() { # link to that folder
+    rmdir "$HOME/.cache/kakaotalk-linux" "$HOME/.cache"
+    mkdir -p "$T/cache"$'\n'/kakaotalk-linux
+    ln -s "$1" "$HOME/.cache"
+    prepare_uninstall "$BASE" "$T/cache"$'\n'/kakaotalk-linux/prefix
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    declined_is_kept "$T/cache"$'\n'/kakaotalk-linux/prefix
+    has "$HOME/.cache/kakaotalk-linux (지우지 않은 폴더가 들어 있어서 남겨 뒀어요)"
+}
+
+test_uninstall_declined_in_newline_cache() {
+    mkdir "$HOME/.cache" "$HOME/.cache/kakaotalk-linux"
+    declined_in_newline_cache "$T/cache"$'\n'
+}
+
+test_uninstall_declined_behind_newline_link() { # readlink output loses the newline too.
+    mkdir "$HOME/.cache" "$HOME/.cache/kakaotalk-linux"
+    ln -s "cache"$'\n' "$T/hop"$'\n'
+    declined_in_newline_cache "$T/hop"$'\n'
+}
+
+test_uninstall_declined_around_cache_behind_newline_link() {
+    rmdir "$HOME/.cache/kakaotalk-linux" 2>/dev/null || true
+    mkdir -p "$T/prefix/cache/kakaotalk-linux"
+    touch "$T/prefix/cache/kakaotalk-linux/file"
+    ln -s "$T/prefix/cache" "$T/hop"$'\n'
+    ln -s "$T/hop"$'\n' "$HOME/.cache"
+    prepare_uninstall "$BASE" "$T/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    declined_is_kept "$T/prefix"
+    exists "$T/prefix/cache/kakaotalk-linux/file"
+}
+
+test_uninstall_never_empties_around_home_behind_newline_link() {
+    mkdir "$T/outer"
+    mv "$HOME" "$T/outer/home"
+    mkdir "$T/local" # Outside, so that only the home folder is in the way.
+    ln -s "$T/local" "$T/outer/home/.local"
+    ln -s "$T/outer/home" "$T/hop"$'\n'
+    ln -s "$T/hop"$'\n' "$HOME"
+    prepare_uninstall "$BASE" "$T/outer"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    exists "$T/outer/drive_c/chat.db"
+    has "  $T/outer (다른 데이터도 있는 폴더라서 지우지 않았어요)"
+}
+
+# A second run must not claim that data it never saw is deleted.
+unverified_stays_reported() { # link that must stay, target to report
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    [ -L "$1" ] || fail "link should stay: $1"
+    gone "$HOME/.local/bin/kakaotalk"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "second run failed"
+    has "  $2 (찾을 수 없어서 확인하지 못했어요)"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_keeps_link_to_missing_data() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    mv "$T/disk" "$T/unmounted"
+    unverified_stays_reported "$BASE" "$T/disk"
+    # Once the folder is back, everything can be deleted.
+    mv "$T/unmounted" "$T/disk"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    gone "$T/disk"
+    gone "$BASE"
+    has "지웠어요."
+}
+
+test_uninstall_keeps_link_to_missing_prefix() {
+    prepare_uninstall "$BASE" "$T/prefix"
+    mv "$T/prefix" "$T/unmounted"
+    unverified_stays_reported "$BASE/prefix" "$T/prefix"
+}
+
+test_uninstall_keeps_missing_prefix_link_in_linked_data() {
+    prepare_uninstall "$T/disk" "$T/prefix"
+    mv "$T/prefix" "$T/unmounted"
+    unverified_stays_reported "$BASE/prefix" "$T/prefix"
+    [ -L "$BASE" ] || fail "data link should stay"
+}
+
+test_uninstall_keeps_link_to_hidden_data() {
+    prepare_uninstall "$T/locked/disk" "$T/locked/disk/prefix"
+    chmod 000 "$T/locked"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "second run hides the error"
+    chmod 700 "$T/locked"
+    [ -L "$BASE" ] || fail "data link should stay"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_keeps_link_to_unreadable_data() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    chmod 000 "$T/disk"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "second run hides the error"
+    chmod 700 "$T/disk"
+    [ -L "$BASE" ] || fail "data link should stay"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_link_through_file() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rm -r "$BASE"
+    touch "$T/file"
+    ln -s "$T/file/" "$BASE"
+    ! run "$ROOT/uninstall.sh" <<< y || fail "exit code hides the error"
+    exists "$HOME/.local/bin/kakaotalk"
+    has "폴더가 아닌 파일"
+    hasnt "줄바꿈"
+}
+
+test_uninstall_cache_linked_to_file() {
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rmdir "$HOME/.cache/kakaotalk-linux"
+    touch "$T/file"
+    ln -s "$T/file" "$HOME/.cache/kakaotalk-linux"
+    run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    exists "$T/file"
+    hasnt "내려받은 설치 파일"
 }
 
 test_install_finishes_with_read_only_fcitx_config() {

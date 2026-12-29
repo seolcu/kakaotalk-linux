@@ -42,6 +42,20 @@ is_missing() { # path
     return 1
 }
 
+# Whether a path is the folder or inside it, told by the files themselves. Comparing text alone misses when
+# $(...) has dropped a newline at the end of a name, so this only ever adds protection to is_inside.
+is_under() { # path folder
+    local place="$1"
+    [ ! "$place" -ef "$2" ] || return 0
+    [ -d "$place" ] || place="${place%/*}"
+    while [ -e "$place" ]; do
+        [ ! "$place" -ef "$2" ] || return 0
+        if [ "$place" -ef "$place/.." ]; then break; fi # The root.
+        place="$place/.."
+    done
+    return 1
+}
+
 # rm removes a symlink but not the folder behind it, where the chat data may really be. That folder may
 # also hold unrelated files, so show it and ask before emptying it. $BASE goes last: it leads to the prefix.
 # These are resolved only once, because deleting one folder can change where the other link leads.
@@ -51,6 +65,10 @@ for path in "$BASE/prefix" "$BASE"; do
     real="$(resolve "$path")" || continue # A link that loops leads to no data.
     # $(...) drops newlines at the end of a folder name, and what is left may name an unrelated folder.
     if { [ -e "$path" ] || [ -e "$real" ]; } && ! [ "$path" -ef "$real" ]; then
+        if [ ! -e "$path" ] && [[ "$(LC_ALL=C; { : < "$path"; } 2>&1)" == *": Not a directory" ]]; then
+            printf '%s 링크의 경로에 폴더가 아닌 파일이 있어서 아무것도 지우지 않았어요. 링크를 확인해 주세요.\n' "$path"
+            exit 1
+        fi
         printf '%s 링크가 가리키는 폴더를 정확히 알 수 없어서 아무것도 지우지 않았어요. 폴더 이름 끝에 줄바꿈이 있는지 확인해 주세요.\n' "$path"
         exit 1
     fi
@@ -76,16 +94,20 @@ left() { LEFT+=("$1 ($2)"); } # path reason
 # Folders the user kept, or that could not be checked. Nothing below may delete them, or anything in them.
 KEPT=()
 keep() { KEPT+=("$1"); left "$@"; } # path reason
+# The data link must then stay too: without it, the next run would not know of this folder and would claim
+# that everything is deleted.
+UNVERIFIED=
+unverified() { UNVERIFIED=1; keep "$@"; } # path reason
 is_kept() { # path
     local kept
     for kept in "${KEPT[@]}"; do
-        if is_inside "$1" "$kept"; then return 0; fi
+        if is_inside "$1" "$kept" || is_under "$1" "$kept"; then return 0; fi
     done
     return 1
 }
 # Deletes a path unless that would touch a kept folder. A link is deleted without following it.
 remove() { # rm-options path
-    local options="$1" place kept
+    local options="$1" place target kept
     shift
     if is_missing "$1"; then return; fi
     if [ ! -e "$1" ] && [ ! -L "$1" ]; then
@@ -94,12 +116,17 @@ remove() { # rm-options path
         return
     fi
     place="$(resolve "${1%/*}")/${1##*/}"
-    if is_kept "$place"; then
-        left "$1" "지우지 않은 폴더 안에 있어서 남겨 뒀어요"
-        return
-    fi
+    # rm does not follow a link, so for a link only the folders around it are looked at, never its target.
+    target="$1"
+    [ ! -L "$1" ] || target="${1%/*}"
     for kept in "${KEPT[@]}"; do
-        if is_inside "$kept" "$place"; then
+        if is_inside "$place" "$kept" || is_under "$target" "$kept"; then
+            left "$1" "지우지 않은 폴더 안에 있어서 남겨 뒀어요"
+            return
+        fi
+    done
+    for kept in "${KEPT[@]}"; do
+        if is_inside "$kept" "$place" || { [ ! -L "$1" ] && is_under "$kept" "$1"; }; then
             left "$1" "지우지 않은 폴더가 들어 있어서 남겨 뒀어요"
             return
         fi
@@ -112,23 +139,29 @@ for real in "${REALS[@]}"; do
     if is_inside "$real" "$EMPTIED"; then continue; fi # Went with the folder around it.
     if is_kept "$real"; then continue; fi # Kept with the folder around it.
     if [ ! -e "$real" ] && ! is_missing "$real"; then
-        keep "$real" "접근할 수 없어서 확인하지 못했어요"
+        unverified "$real" "접근할 수 없어서 확인하지 못했어요"
         STATUS=1
         continue
     fi
     if [ ! -d "$real" ]; then # Perhaps on a drive that is not mounted now.
-        keep "$real" "찾을 수 없어서 확인하지 못했어요"
+        unverified "$real" "찾을 수 없어서 확인하지 못했어요"
         continue
     fi
     if ! entries="$(ls -A -- "$real")"; then
-        keep "$real" "읽을 수 없어서 확인하지 못했어요"
+        unverified "$real" "읽을 수 없어서 확인하지 못했어요"
         STATUS=1
         continue
     fi
     [ -n "$entries" ] || continue
-    if is_inside "$(resolve "$HOME")" "$real" || is_inside "$(resolve "$DATA")" "$real"; then
+    if is_inside "$(resolve "$HOME")" "$real" || is_inside "$(resolve "$DATA")" "$real" ||
+        is_under "$HOME" "$real" || is_under "$DATA" "$real"; then
         # Emptying it would take the home folder or other apps' data along.
         left "$real" "다른 데이터도 있는 폴더라서 지우지 않았어요"
+        continue
+    fi
+    # The prefix comes first, so this is the data folder, with the prefix link somewhere in it.
+    if [ -n "$UNVERIFIED" ]; then
+        keep "$real" "확인하지 못한 폴더로 가는 링크가 들어 있어서 남겨 뒀어요"
         continue
     fi
     printf '\n%s 안에 있는 항목:\n%s\n' "$real" "$entries"
@@ -149,7 +182,11 @@ done
 
 CACHE_REAL=
 [ ! -L "$CACHE" ] || CACHE_REAL="$(resolve "$CACHE")" || CACHE_REAL=
-remove -rf "$BASE"
+if [ -n "$UNVERIFIED" ]; then
+    left "$BASE" "확인하지 못한 폴더로 가는 링크를 남겨 두려고 지우지 않았어요"
+else
+    remove -rf "$BASE"
+fi
 remove -rf "$CACHE"
 remove -f "$HOME/.local/bin/kakaotalk"
 remove -f "$DATA/applications/kakaotalk.desktop"
@@ -162,7 +199,7 @@ else
     printf '  %s\n' "${LEFT[@]}"
 fi
 # Only downloads, so not worth a question. An empty or missing folder is not worth a mention either.
-if [ -n "$CACHE_REAL" ] && ! is_missing "$CACHE_REAL" \
+if [ -n "$CACHE_REAL" ] && ! is_missing "$CACHE_REAL" && { [ -d "$CACHE_REAL" ] || [ ! -e "$CACHE_REAL" ]; } \
     && { ! entries="$(ls -A -- "$CACHE_REAL" 2>/dev/null)" || [ -n "$entries" ]; }; then
     echo "내려받은 설치 파일은 $CACHE_REAL 에 남아 있어요."
 fi
