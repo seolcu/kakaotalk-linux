@@ -44,10 +44,11 @@ is_missing() { # path
 
 # A bind mount shows one folder at several paths, and neither the text of a path nor its .. tells. So this sets
 # PLACES to where in its file system a folder is, followed by the same for everything mounted inside it.
-# PLACES stays empty for a folder that cannot be opened.
+# PLACES stays empty for a folder that cannot be opened. MOUNTED is set to the paths mounted inside the folder.
 find_places() { # folder
     local folder mount id device root point key value
     PLACES=()
+    MOUNTED=()
     # The dot keeps $(...) from dropping newlines at the end of the name.
     folder="$(CDPATH='' cd -P -- "${1:-/}" 2>/dev/null && pwd -P && echo .)" || return 0
     folder="${folder%$'\n.'}"
@@ -62,6 +63,8 @@ find_places() { # folder
             PLACES=("$device:${root%/}${folder#"${point%/}"}" "${PLACES[@]}")
         elif is_inside "$point" "$folder"; then
             PLACES+=("$device:${root%/}")
+            # A later mount can hide this one. Then it is not in the folder any more.
+            [ "$point" = "$folder" ] || is_missing "$point" || MOUNTED+=("$point")
         fi
     done < /proc/self/mountinfo
 }
@@ -105,6 +108,7 @@ is_under() { # path folder
 # also hold unrelated files, so show it and ask before emptying it. $BASE goes last: it leads to the prefix.
 # These are resolved only once, because deleting one folder can change where the other link leads.
 REALS=()
+LINKS=()
 for path in "$BASE/prefix" "$BASE"; do
     [ -L "$path" ] || continue
     real="$(resolve "$path")" || continue # A link that loops leads to no data.
@@ -120,6 +124,7 @@ for path in "$BASE/prefix" "$BASE"; do
     # A prefix linked to somewhere inside the data folder goes with that folder.
     if [ "$path" != "$BASE" ] && is_inside "$real" "$(resolve "$BASE")"; then continue; fi
     REALS+=("$real")
+    LINKS+=("$path")
     printf '데이터 폴더가 다른 위치로 연결돼 있어요: %s -> %s\n' "$path" "$real"
 done
 
@@ -134,15 +139,57 @@ fi
 # One thing that cannot be deleted must not stop the rest, so note it, go on, and exit with an error.
 LEFT=()
 STATUS=0
-left() { LEFT+=("$1 ($2)"); } # path reason
+MOUNTS_LEFT=
+left() { # path reason
+    LEFT+=("$1 ($2)")
+    find_places "$1"
+    [ "${#MOUNTED[@]}" = 0 ] || MOUNTS_LEFT=1
+}
 
 # Folders the user kept, or that could not be checked. Nothing below may delete them, or anything in them.
 KEPT=()
 keep() { KEPT+=("$1"); left "$@"; } # path reason
-# The data link must then stay too: without it, the next run would not know of this folder and would claim
-# that everything is deleted.
+# For a folder that a later run may be able to delete. The data link must then stay too: without it, that run
+# would not know of this folder and would claim that everything is deleted.
 UNVERIFIED=
 unverified() { UNVERIFIED=1; keep "$@"; } # path reason
+# rm also deletes what is mounted inside a folder, though it is really somewhere else and may be unrelated, or
+# a folder that the user kept in an earlier run. So a folder with mounts inside is left as a whole.
+has_mounts() { # folder
+    find_places "$1"
+    [ "${#MOUNTED[@]}" != 0 ] || return 1
+    MOUNT_REASON="안에 마운트된 곳이 있어서 지우지 않았어요: ${MOUNTED[0]}"
+    STATUS=1
+}
+# Folders left because the home folder is in them, so what this script deletes may be in them too. They must still
+# not lose what is only mounted there.
+REFUSED=()
+is_mounted_in_refused() { # folder, its real path
+    local refused point points
+    for refused in "${REFUSED[@]}"; do
+        find_places "$refused"
+        points=("${MOUNTED[@]}")
+        for point in "${points[@]}"; do
+            if ! is_inside "$2" "$point" && shares_files "$point" "$1"; then return 0; fi
+        done
+    done
+    return 1
+}
+# The cache folder may hold something that install.sh did not download there, even a folder that the user kept in
+# an earlier run. That run has deleted the link to it, so only its name can tell.
+has_other_files() { # cache folder
+    local entry inner
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        if is_missing "$entry"; then continue; fi # A pattern without a match.
+        # An empty folder is no loss, such as one that something was mounted on.
+        if [ -d "$entry" ] && inner="$(ls -A -- "$entry" 2>/dev/null)" && [ -z "$inner" ]; then continue; fi
+        case "${entry##*/}" in
+            umu-*.tar* | GE-Proton*.tar.gz* | assets-v* | KakaoTalk_Setup.exe* | lost+found) ;;
+            *) return 0 ;;
+        esac
+    done
+    return 1
+}
 is_kept() { # path
     local kept
     for kept in "${KEPT[@]}"; do
@@ -185,6 +232,18 @@ remove() { # rm-options path
         left "$1" "다른 데이터도 있는 폴더라서 지우지 않았어요"
         return
     fi
+    if [ "$1" = "$CACHE" ] && [ ! -L "$1" ] && ! [ "$1" -ef "$BASE" ] && has_other_files "$1"; then
+        left "$1" "내려받은 설치 파일이 아닌 것도 있어서 지우지 않았어요"
+        return
+    fi
+    if [ ! -L "$1" ] && has_mounts "$1"; then
+        keep "$1" "$MOUNT_REASON"
+        return
+    fi
+    if [ ! -L "$1" ] && is_mounted_in_refused "$1" "$place"; then
+        keep "$1" "지우지 않은 폴더에 마운트돼 있어서 남겨 뒀어요"
+        return
+    fi
     rm "$options" -- "$1" || { left "$1" "지우지 못했어요"; STATUS=1; }
 }
 
@@ -211,6 +270,7 @@ for real in "${REALS[@]}"; do
     [ -n "$entries" ] || continue
     # Emptying it would take the home folder or other apps' data along.
     if is_inside "$(resolve "$HOME")" "$real" || is_inside "$(resolve "$DATA")" "$real"; then
+        REFUSED+=("$real")
         left "$real" "다른 데이터도 있는 폴더라서 지우지 않았어요"
         continue
     fi
@@ -222,7 +282,7 @@ for real in "${REALS[@]}"; do
     fi
     # The prefix comes first, so this is the data folder, with the prefix link somewhere in it.
     if [ -n "$UNVERIFIED" ]; then
-        keep "$real" "확인하지 못한 폴더로 가는 링크가 들어 있어서 남겨 뒀어요"
+        keep "$real" "위 폴더로 가는 링크가 들어 있어서 남겨 뒀어요"
         continue
     fi
     # Not asked about, because a yes would also delete the folder kept just now.
@@ -234,7 +294,11 @@ for real in "${REALS[@]}"; do
     done
     printf '\n%s 안에 있는 항목:\n%s\n' "$real" "$entries"
     read -r -p "이 폴더의 내용을 모두 지울까요? 카카오톡과 관계없는 파일이 있다면 함께 지워져요. [y/N] " answer || answer=
-    if [ "$answer" = y ] || [ "$answer" = Y ]; then
+    if [ "$answer" != y ] && [ "$answer" != Y ]; then
+        keep "$real" "지우지 않았어요"
+    elif has_mounts "$real"; then
+        unverified "$real" "$MOUNT_REASON"
+    else
         EMPTIED="$real"
         if (shopt -s dotglob nullglob; rm -rf -- "${real:?}"/*); then
             # The folder may be a mount point, or its parent may not be writable. Empty is good enough.
@@ -243,8 +307,6 @@ for real in "${REALS[@]}"; do
             keep "$real" "일부를 지우지 못했어요"
             STATUS=1
         fi
-    else
-        keep "$real" "지우지 않았어요"
     fi
 done
 
@@ -252,7 +314,7 @@ LINKED_LEFT="${#LEFT[@]}"
 CACHE_REAL=
 [ ! -L "$CACHE" ] || CACHE_REAL="$(resolve "$CACHE")" || CACHE_REAL=
 if [ -n "$UNVERIFIED" ]; then
-    left "$BASE" "확인하지 못한 폴더로 가는 링크를 남겨 두려고 지우지 않았어요"
+    left "$BASE" "위 폴더로 가는 링크를 남겨 두려고 지우지 않았어요"
 else
     remove -rf "$BASE"
 fi
@@ -266,8 +328,15 @@ if [ "${#LEFT[@]}" = 0 ]; then
 else
     printf '\n아래 위치를 뺀 나머지는 지웠어요. 대화 데이터가 남아 있을 수 있으니 확인하고 직접 지워 주세요.\n'
     printf '  %s\n' "${LEFT[@]}"
-    if [ "$LINKED_LEFT" != 0 ] && is_missing "$BASE"; then
-        echo "이 위치로 가는 링크는 지웠으니, 다시 실행해도 여기 남은 데이터는 찾지 못해요. 위치를 적어 두세요."
+    for link in "${LINKS[@]}"; do
+        if [ "$LINKED_LEFT" = 0 ] || [ -L "$link" ]; then continue; fi
+        echo "데이터 링크는 지웠으니, 다시 실행해도 아래 위치에 남은 데이터는 찾지 못해요. 위치를 적어 두세요."
+        printf '  %s\n' "${LEFT[@]:0:LINKED_LEFT}"
+        break
+    done
+    if [ -n "$MOUNTS_LEFT" ]; then
+        echo "남은 폴더 안에 마운트된 곳이 있어요. 폴더째 지우면 마운트한 원래 폴더의 파일까지 지워져요."
+        echo "먼저 마운트를 해제하고 다시 실행해 주세요. 마운트한 원래 폴더가 지울 폴더 밖에 있으면 그 파일은 남아요."
     fi
 fi
 # An earlier run deletes the link to a folder that it leaves, so there may still be data somewhere.
