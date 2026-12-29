@@ -109,6 +109,9 @@ is_kept() { # path
 remove() { # rm-options path
     local options="$1" place target kept
     shift
+    # The data folder, already reported as kept for its link. The cache folder is the same path when
+    # XDG_DATA_HOME and XDG_CACHE_HOME are.
+    if [ -n "$UNVERIFIED" ] && [ "${1##*/}" = "${BASE##*/}" ] && [ "${1%/*}" -ef "$DATA" ]; then return; fi
     if is_missing "$1"; then return; fi
     if [ ! -e "$1" ] && [ ! -L "$1" ]; then
         left "$1" "접근할 수 없어서 확인하지 못했어요"
@@ -131,6 +134,11 @@ remove() { # rm-options path
             return
         fi
     done
+    # Such as a cache folder with the home folder in it, which may have been refused above.
+    if [ ! -L "$1" ] && [ -d "$1" ] && { is_under "$HOME" "$1" || is_under "$DATA" "$1"; }; then
+        left "$1" "다른 데이터도 있는 폴더라서 지우지 않았어요"
+        return
+    fi
     rm "$options" -- "$1" || { left "$1" "지우지 못했어요"; STATUS=1; }
 }
 
@@ -153,10 +161,15 @@ for real in "${REALS[@]}"; do
         continue
     fi
     [ -n "$entries" ] || continue
-    if is_inside "$(resolve "$HOME")" "$real" || is_inside "$(resolve "$DATA")" "$real" ||
-        is_under "$HOME" "$real" || is_under "$DATA" "$real"; then
-        # Emptying it would take the home folder or other apps' data along.
+    # Emptying it would take the home folder or other apps' data along.
+    if is_inside "$(resolve "$HOME")" "$real" || is_inside "$(resolve "$DATA")" "$real"; then
         left "$real" "다른 데이터도 있는 폴더라서 지우지 않았어요"
+        continue
+    fi
+    # Only the files show it, so without this check the user would be asked, and could say no. Keep it as if
+    # they had, with the downloads and anything else in it.
+    if is_under "$HOME" "$real" || is_under "$DATA" "$real"; then
+        keep "$real" "다른 데이터도 있는 폴더라서 지우지 않았어요"
         continue
     fi
     # The prefix comes first, so this is the data folder, with the prefix link somewhere in it.

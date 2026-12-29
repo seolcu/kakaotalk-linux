@@ -21,7 +21,8 @@ stub() { # name, body on stdin
 
 run() { # script, answers on stdin
     env -i HOME="$HOME" PATH="$STUBS:/usr/bin:/bin" LC_ALL=C.UTF-8 STUB_LOG="$LOG" SETUP_FAILS="${SETUP_FAILS:-}" \
-        CURL_FAILS="${CURL_FAILS:-}" KAKAOTALK_LINUX_ASSETS="$T/assets" bash "$1" > "$OUT" 2>&1
+        CURL_FAILS="${CURL_FAILS:-}" XDG_DATA_HOME="${TEST_DATA_HOME:-}" XDG_CACHE_HOME="${TEST_CACHE_HOME:-}" \
+        KAKAOTALK_LINUX_ASSETS="$T/assets" bash "$1" > "$OUT" 2>&1
 }
 
 setup() {
@@ -600,6 +601,86 @@ test_uninstall_cache_linked_to_file() {
     run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
     exists "$T/file"
     hasnt "내려받은 설치 파일"
+}
+
+# The chat data and the home folder are both in the folder that is also this app's cache folder.
+home_in_cache() { # link to the home folder
+    local folder="$T/x/kakaotalk-linux"
+    mkdir -p "$folder/home" "$T/d"
+    echo chat > "$folder/chat.db"
+    touch "$folder/home/photo"
+    rmdir "$HOME"
+    ln -s "$1" "$HOME"
+    ln -s "$folder" "$T/d/kakaotalk-linux"
+    TEST_DATA_HOME="$T/d" TEST_CACHE_HOME="$T/x" run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    exists "$folder/chat.db"
+    exists "$folder/home/photo"
+    has "다른 데이터도 있는 폴더라서 지우지 않았어요"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_refused_cache_around_home() {
+    home_in_cache "$T/x/kakaotalk-linux/home"
+}
+
+test_uninstall_refused_cache_around_home_behind_newline_link() {
+    ln -s "$T/x/kakaotalk-linux/home" "$T/hop"$'\n'
+    home_in_cache "$T/hop"$'\n'
+}
+
+test_uninstall_refused_folder_keeps_cache_behind_newline_link() {
+    mkdir "$T/outer" "$T/local" # ~/.local is outside, so that only the home folder is in the way.
+    mv "$HOME" "$T/outer/home"
+    ln -s "$T/local" "$T/outer/home/.local"
+    ln -s "$T/outer/home" "$T/hop"$'\n'
+    ln -s "$T/hop"$'\n' "$HOME"
+    prepare_uninstall "$BASE" "$T/outer"
+    touch "$HOME/.cache/kakaotalk-linux/umu-1.tar"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    exists "$T/outer/drive_c/chat.db"
+    exists "$T/outer/home/.cache/kakaotalk-linux/umu-1.tar"
+}
+
+test_uninstall_never_empties_around_data_behind_newline_link() {
+    mkdir -p "$T/outer/share" "$HOME/.local"
+    ln -s "$T/outer/share" "$T/hop"$'\n'
+    ln -s "$T/hop"$'\n' "$HOME/.local/share"
+    prepare_uninstall "$BASE" "$T/outer"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    exists "$T/outer/drive_c/chat.db"
+    exists "$T/outer/share/kakaotalk-linux/versions.env"
+    has "  $T/outer (다른 데이터도 있는 폴더라서 지우지 않았어요)"
+}
+
+test_uninstall_keeps_launcher_in_declined_folder_behind_newline_link() {
+    mkdir -p "$T/prefix/bin" "$HOME/.local"
+    ln -s "$T/prefix/bin" "$T/hop"$'\n'
+    ln -s "$T/hop"$'\n' "$HOME/.local/bin"
+    prepare_uninstall "$BASE" "$T/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    exists "$T/prefix/bin/kakaotalk"
+    has "kakaotalk (지우지 않은 폴더 안에 있어서 남겨 뒀어요)"
+}
+
+# With XDG_DATA_HOME and XDG_CACHE_HOME set to one folder, the data folder is also the cache folder.
+unverified_stays_in_shared_folder() { # link
+    TEST_DATA_HOME="$T/x" TEST_CACHE_HOME="$T/x" run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
+    [ -L "$1" ] || fail "link should stay: $1"
+    TEST_DATA_HOME="$T/x" TEST_CACHE_HOME="$T/x" run "$ROOT/uninstall.sh" <<< y || fail "second run failed"
+    has "$T/nowhere (찾을 수 없어서 확인하지 못했어요)"
+    ! grep -q '^지웠어요' "$OUT" || fail "claims the data is deleted"
+}
+
+test_uninstall_keeps_data_link_that_is_also_the_cache() {
+    mkdir "$T/x"
+    ln -s "$T/nowhere" "$T/x/kakaotalk-linux"
+    unverified_stays_in_shared_folder "$T/x/kakaotalk-linux"
+}
+
+test_uninstall_keeps_prefix_link_in_folder_that_is_also_the_cache() {
+    mkdir -p "$T/x/kakaotalk-linux"
+    ln -s "$T/nowhere" "$T/x/kakaotalk-linux/prefix"
+    unverified_stays_in_shared_folder "$T/x/kakaotalk-linux/prefix"
 }
 
 test_install_finishes_with_read_only_fcitx_config() {
