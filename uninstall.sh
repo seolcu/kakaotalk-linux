@@ -44,11 +44,13 @@ is_missing() { # path
 
 # A bind mount shows one folder at several paths, and neither the text of a path nor its .. tells. So this sets
 # PLACES to where in its file system a folder is, followed by the same for everything mounted inside it.
-# PLACES stays empty for a folder that cannot be opened. MOUNTED is set to the paths mounted inside the folder.
+# PLACES stays empty for a folder that cannot be opened. MOUNTED is set to the paths mounted inside the folder,
+# which may be single files, and MOUNTED_PLACES to where each of them is.
 find_places() { # folder
     local folder mount id device root point key value
     PLACES=()
     MOUNTED=()
+    MOUNTED_PLACES=()
     # The dot keeps $(...) from dropping newlines at the end of the name.
     folder="$(CDPATH='' cd -P -- "${1:-/}" 2>/dev/null && pwd -P && echo .)" || return 0
     folder="${folder%$'\n.'}"
@@ -64,7 +66,9 @@ find_places() { # folder
         elif is_inside "$point" "$folder"; then
             PLACES+=("$device:${root%/}")
             # A later mount can hide this one. Then it is not in the folder any more.
-            [ "$point" = "$folder" ] || is_missing "$point" || MOUNTED+=("$point")
+            if [ "$point" = "$folder" ] || is_missing "$point"; then continue; fi
+            MOUNTED+=("$point")
+            MOUNTED_PLACES+=("$device:${root%/}")
         fi
     done < /proc/self/mountinfo
 }
@@ -103,6 +107,14 @@ is_under() { # path folder
     done
     return 1
 }
+
+# Without mount information, nothing below could tell that a folder the user keeps is also in one to delete.
+# /proc shows itself when it works, and KakaoTalk does not run without it either.
+find_places /proc 2>/dev/null || true
+if [ "${#PLACES[@]}" = 0 ]; then
+    echo "마운트 정보(/proc/self/mountinfo)를 읽을 수 없어서 아무것도 지우지 않았어요. /proc을 읽을 수 있는 환경에서 다시 실행해 주세요."
+    exit 1
+fi
 
 # rm removes a symlink but not the folder behind it, where the chat data may really be. That folder may
 # also hold unrelated files, so show it and ask before emptying it. $BASE goes last: it leads to the prefix.
@@ -169,19 +181,33 @@ has_mounts() { # folder
 # Folders left because the home folder is in them, so what this script deletes may be in them too. They must still
 # not lose what is only mounted there.
 REFUSED=()
+is_around_home() { is_inside "$(resolve "$HOME")" "$1" || is_inside "$(resolve "$DATA")" "$1"; } # real path
 is_mounted_in_refused() { # folder, its real path
-    local refused point points
+    local refused place places i
+    find_places "$1"
+    places=("${PLACES[@]}")
     for refused in "${REFUSED[@]}"; do
         find_places "$refused"
-        points=("${MOUNTED[@]}")
-        for point in "${points[@]}"; do
-            if ! is_inside "$2" "$point" && shares_files "$point" "$1"; then return 0; fi
+        for i in "${!MOUNTED[@]}"; do
+            if is_inside "$2" "${MOUNTED[i]}"; then continue; fi
+            for place in "${places[@]}"; do
+                if is_inside "$place" "${MOUNTED_PLACES[i]}" || is_inside "${MOUNTED_PLACES[i]}" "$place"; then
+                    UNMOUNT_HELPS=1
+                    MOUNT_REASON="지우지 않은 폴더에 마운트돼 있어서 남겨 뒀어요: ${MOUNTED[i]}"
+                    STATUS=1
+                    return 0
+                fi
+            done
         done
     done
     return 1
 }
 # The cache folder may hold something that install.sh did not download there, even a folder that the user kept in
 # an earlier run. That run has deleted the link to it, so only its name can tell.
+# OTHER is set to the name of one such thing. Chat data comes in folders, so MAYBE_CHAT tells if there is more
+# than plain files.
+OTHER=
+MAYBE_CHAT=
 has_other_files() { # cache folder
     local entry inner
     for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
@@ -190,10 +216,13 @@ has_other_files() { # cache folder
         if [ -d "$entry" ] && inner="$(ls -A -- "$entry" 2>/dev/null)" && [ -z "$inner" ]; then continue; fi
         case "${entry##*/}" in
             umu-*.tar* | GE-Proton*.tar.gz* | assets-v* | KakaoTalk_Setup.exe* | lost+found) ;;
-            *) return 0 ;;
+            *)
+                OTHER="${entry##*/}"
+                if [ ! -f "$entry" ] || [ -L "$entry" ]; then MAYBE_CHAT=1; return 0; fi
+                ;;
         esac
     done
-    return 1
+    [ -n "$OTHER" ]
 }
 is_kept() { # path
     local kept
@@ -238,7 +267,7 @@ remove() { # rm-options path
         return
     fi
     if [ "$1" = "$CACHE" ] && [ ! -L "$1" ] && ! [ "$1" -ef "$BASE" ] && has_other_files "$1"; then
-        left "$1" "내려받은 설치 파일이 아닌 것도 있어서 지우지 않았어요"
+        left "$1" "내려받은 설치 파일이 아닌 것도 있어서 지우지 않았어요: $OTHER"
         return
     fi
     if [ ! -L "$1" ] && has_mounts "$1"; then
@@ -246,8 +275,7 @@ remove() { # rm-options path
         return
     fi
     if [ ! -L "$1" ] && is_mounted_in_refused "$1" "$place"; then
-        UNMOUNT_HELPS=1
-        keep "$1" "지우지 않은 폴더에 마운트돼 있어서 남겨 뒀어요"
+        keep "$1" "$MOUNT_REASON"
         return
     fi
     rm "$options" -- "$1" || { left "$1" "지우지 못했어요"; STATUS=1; }
@@ -258,6 +286,10 @@ if is_missing "$BASE"; then NO_DATA=1; fi
 EMPTIED=/dev/null
 PREFIX_EMPTIED=
 PREFIX_WAS_EMPTY=
+# Known before anything is deleted, because the data folder may be the one that is refused.
+for real in "${REALS[@]}"; do
+    if is_around_home "$real" || is_under "$HOME" "$real" || is_under "$DATA" "$real"; then REFUSED+=("$real"); fi
+done
 for real in "${REALS[@]}"; do
     if is_inside "$real" "$EMPTIED"; then continue; fi # Went with the folder around it.
     if is_kept "$real"; then continue; fi # Kept with the folder around it.
@@ -280,8 +312,7 @@ for real in "${REALS[@]}"; do
         continue
     fi
     # Emptying it would take the home folder or other apps' data along.
-    if is_inside "$(resolve "$HOME")" "$real" || is_inside "$(resolve "$DATA")" "$real"; then
-        REFUSED+=("$real")
+    if is_around_home "$real"; then
         left "$real" "다른 데이터도 있는 폴더라서 지우지 않았어요"
         continue
     fi
@@ -307,7 +338,7 @@ for real in "${REALS[@]}"; do
     read -r -p "이 폴더의 내용을 모두 지울까요? 카카오톡과 관계없는 파일이 있다면 함께 지워져요. [y/N] " answer || answer=
     if [ "$answer" != y ] && [ "$answer" != Y ]; then
         keep "$real" "지우지 않았어요"
-    elif has_mounts "$real"; then
+    elif has_mounts "$real" || is_mounted_in_refused "$real" "$real"; then
         unverified "$real" "$MOUNT_REASON"
     else
         EMPTIED="$real"
@@ -338,7 +369,11 @@ remove -f "$DATA/icons/hicolor/256x256/apps/kakaotalk.png"
 if [ "${#LEFT[@]}" = 0 ]; then
     if [ -n "$NO_DATA" ]; then echo "실행 파일과 메뉴 항목은 남아 있지 않아요."; else echo "지웠어요."; fi
 else
-    printf '\n아래 위치를 뺀 나머지는 지웠어요. 대화 데이터가 남아 있을 수 있으니 확인하고 직접 지워 주세요.\n'
+    if [ "${#LEFT[@]}" = 1 ] && [ -n "$OTHER" ] && [ -z "$MAYBE_CHAT$MOUNTS_LEFT" ]; then # Only the cache folder.
+        printf '\n아래 폴더를 뺀 나머지는 지웠어요. 필요한 파일이 있는지 확인하고 직접 지워 주세요.\n'
+    else
+        printf '\n아래 위치를 뺀 나머지는 지웠어요. 대화 데이터가 남아 있을 수 있으니 확인하고 직접 지워 주세요.\n'
+    fi
     printf '  %s\n' "${LEFT[@]}"
     for link in "${LINKS[@]}"; do
         if [ "$LINKED_LEFT" = 0 ] || [ -L "$link" ]; then continue; fi
@@ -356,7 +391,13 @@ fi
 # be where a drive goes, so then the link goes only if the folder is gone too, such as with the cache.
 if [ "${LINKS[0]:-}" = "$BASE/prefix" ] && [ -L "$BASE/prefix" ] &&
     { [ -n "$PREFIX_EMPTIED" ] || { [ -n "$PREFIX_WAS_EMPTY" ] && [ ! -e "$BASE/prefix" ]; }; }; then
-    rm -f -- "$BASE/prefix" || STATUS=1
+    # If the link cannot go, the empty folder must be there for the next run.
+    if ! rm -f -- "$BASE/prefix"; then
+        STATUS=1
+        if mkdir -p -- "${REALS[0]}"; then
+            echo "${REALS[0]} 에는 빈 폴더를 남겨 뒀어요. 데이터 폴더의 권한을 고치고 다시 실행해서 제거가 끝나면 지워도 돼요."
+        fi
+    fi
 fi
 # An earlier run deletes the link to a folder that it leaves, so there may still be data somewhere.
 if [ -n "$NO_DATA" ]; then
