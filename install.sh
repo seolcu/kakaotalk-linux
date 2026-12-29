@@ -44,6 +44,18 @@ done
 # Not a pipe into grep -q: with pipefail, a long list kills fc-list with SIGPIPE and reads as no fonts.
 [ -n "$(fc-list :lang=ko 2>/dev/null)" ] || printf '주의: 한글 글꼴이 없어요. Noto Sans CJK 글꼴 설치를 권해요.\n'
 
+# The chat data may be on a drive that is not connected now, so neither delete the link nor install elsewhere.
+for link in "$BASE" "$BASE/prefix"; do
+    if [ -L "$link" ] && { [ ! -d "$link" ] || [ ! -r "$link" ] || [ ! -x "$link" ]; }; then
+        die "대화 데이터 링크가 가리키는 폴더를 열 수 없어서 설치하지 않았어요.
+  링크: $link -> $(readlink -- "$link")
+  폴더가 다른 드라이브에 있다면 연결하고, 접근 권한도 확인한 뒤 다시 실행해 주세요.
+  처음 설치라서 아직 없는 폴더라면 그 폴더를 먼저 만들고 다시 실행해 주세요.
+  그 폴더의 대화 데이터가 필요 없다면 링크만 지우고 다시 실행하세요. 데이터 없이 새로 설치돼요.
+    rm -- $(printf %q "$link")"
+    fi
+done
+
 if [ -x "$BASE/kakaotalk-helper" ] && KAKAO_PREFIX="$BASE/prefix" "$BASE/kakaotalk-helper" running; then
     die "카카오톡을 먼저 종료한 뒤 다시 실행해 주세요."
 fi

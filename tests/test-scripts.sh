@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs install.sh and uninstall.sh in throwaway home folders, with downloads and Proton stubbed out.
 # Usage: tests/test-scripts.sh. Needs no network and never touches the real home folder.
+# Tests with a bind mount make it in a namespace of their own, and are skipped where that is not allowed.
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
@@ -22,7 +23,15 @@ stub() { # name, body on stdin
 run() { # script, answers on stdin
     env -i HOME="$HOME" PATH="$STUBS:/usr/bin:/bin" LC_ALL=C.UTF-8 STUB_LOG="$LOG" SETUP_FAILS="${SETUP_FAILS:-}" \
         CURL_FAILS="${CURL_FAILS:-}" XDG_DATA_HOME="${TEST_DATA_HOME:-}" XDG_CACHE_HOME="${TEST_CACHE_HOME:-}" \
-        KAKAOTALK_LINUX_ASSETS="$T/assets" bash "$1" > "$OUT" 2>&1
+        KAKAOTALK_LINUX_ASSETS="${TEST_ASSETS-$T/assets}" "${MOUNT[@]}" bash "$1" > "$OUT" 2>&1
+}
+
+MOUNT=()
+mounted() { # folder, where run must also show it
+    unshare -rm mount --bind "$TMP" "$TMP" 2>/dev/null || exit 77
+    mkdir -p "$1" "$2"
+    # shellcheck disable=SC2016
+    MOUNT=(unshare -rm bash -c 'mount --bind "$1" "$2" && shift 2 && exec "$@"' _ "$1" "$2")
 }
 
 setup() {
@@ -46,7 +55,7 @@ STUB
     stub python3 << 'STUB'
 echo setup >> "$STUB_LOG"
 app="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk"
-mkdir -p "$app"
+mkdir -p "$(readlink -m "$WINEPREFIX")" "$app" # umu also makes the folder that a broken link leads to.
 echo exe > "$app/KakaoTalk.exe"
 [ -z "$SETUP_FAILS" ] || exit 1
 echo done > "$app/finished"
@@ -455,13 +464,14 @@ test_uninstall_hidden_link_targets() {
 
 test_uninstall_not_installed() {
     run "$ROOT/uninstall.sh" <<< y || fail "uninstall failed"
-    [ "$(cat "$OUT")" = "지웠어요.
+    [ "$(cat "$OUT")" = "실행 파일과 메뉴 항목은 남아 있지 않아요.
+$BASE 폴더가 없어서 지울 대화 데이터를 찾지 못했어요. 전에 다른 위치에 남긴 데이터가 있다면 그대로 있어요.
 umu 실행 환경(~/.local/share/umu)은 다른 앱이 쓸 수 있어서 남겨 뒀어요." ] || { cat "$OUT"; fail "wrong output"; }
     # Folders on the way that are a file, or a link that loops, hold nothing either.
     touch "$HOME/.local"
     ln -s .cache "$HOME/.cache"
     run "$ROOT/uninstall.sh" <<< y || { cat "$OUT"; fail "uninstall failed"; }
-    has "지웠어요."
+    has "$BASE 폴더가 없어서"
     hasnt "아래 위치"
 }
 
@@ -683,6 +693,416 @@ test_uninstall_keeps_prefix_link_in_folder_that_is_also_the_cache() {
     unverified_stays_in_shared_folder "$T/x/kakaotalk-linux/prefix"
 }
 
+# A bind mount shows the declined folder at a second path, through which it must not be deleted.
+declined_through_mount() { # chat data folder, answers
+    local status=0
+    run "$ROOT/uninstall.sh" <<< "$2" || status=$?
+    declined_is_kept "$1"
+    [ "$status" = 0 ] || { cat "$OUT"; fail "uninstall failed"; }
+    has "(지우지 않은 폴더가 들어 있어서 남겨 뒀어요)"
+}
+
+test_uninstall_declined_in_mounted_data() {
+    mounted "$T/disk" "$T/mnt"
+    prepare_uninstall "$T/disk" "$T/disk/real"
+    rm "$BASE/prefix"
+    ln -s "$T/mnt/real" "$BASE/prefix"
+    declined_through_mount "$T/disk/real" $'y\nn\ny'
+}
+
+test_uninstall_declined_mount_of_folder_in_linked_data() {
+    mounted "$T/disk/real" "$T/mnt"
+    prepare_uninstall "$T/disk" "$T/disk/real"
+    rm "$BASE/prefix"
+    ln -s "$T/mnt" "$BASE/prefix"
+    declined_through_mount "$T/disk/real" $'y\nn\ny'
+}
+
+test_uninstall_declined_mount_of_folder_in_data() {
+    mounted "$BASE/real" "$T/my 1\\2 disk" # mountinfo escapes such names.
+    prepare_uninstall "$BASE" "$BASE/real"
+    ln -s "$T/my 1\\2 disk" "$BASE/prefix.new"
+    mv -T "$BASE/prefix.new" "$BASE/prefix"
+    declined_through_mount "$BASE/real" $'y\nn'
+}
+
+test_uninstall_declined_folder_with_mount_from_data() {
+    mounted "$BASE/drive_c" "$T/prefix/drive_c"
+    prepare_uninstall "$BASE" "$T/prefix"
+    mv "$T/prefix/drive_c/chat.db" "$BASE/drive_c/" # The same place, once mounted.
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    exists "$BASE/drive_c/chat.db"
+    has "$BASE (지우지 않은 폴더가 들어 있어서 남겨 뒀어요)"
+}
+
+test_uninstall_declined_folder_mounted_in_cache() {
+    mounted "$T/prefix/drive_c" "$HOME/.cache/kakaotalk-linux/mnt"
+    prepare_uninstall "$BASE" "$T/prefix"
+    declined_through_mount "$T/prefix" $'y\nn'
+    gone "$BASE"
+}
+
+test_uninstall_never_empties_around_mounted_home() {
+    mkdir -p "$T/disk/homes" "$T/share"
+    mv "$HOME" "$T/disk/homes/me"
+    mounted "$T/disk/homes" "$T/homes"
+    echo photo > "$T/disk/homes/me/photo"
+    ln -s "$T/disk" "$T/share/kakaotalk-linux"
+    HOME="$T/homes/me" TEST_DATA_HOME="$T/share" run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "uninstall failed"
+    exists "$T/disk/homes/me/photo"
+    has "  $T/disk (다른 데이터도 있는 폴더라서 지우지 않았어요)"
+}
+
+test_uninstall_mounted_data_confirmed() { # The checks above must not get in the way of a yes.
+    mounted "$T/disk" "$T/mnt"
+    prepare_uninstall "$T/disk" "$T/disk/real"
+    rm "$BASE/prefix"
+    ln -s "$T/mnt/real" "$BASE/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\ny\ny' || fail "uninstall failed"
+    gone "$T/disk/real"
+    gone "$BASE"
+    has "지웠어요."
+    hasnt "아래 위치"
+}
+
+test_uninstall_declined_on_unrelated_mount() { # So the data folder can still go.
+    mounted "$T/source" "$T/mnt"
+    prepare_uninstall "$T/disk" "$T/source/prefix"
+    rm "$BASE/prefix"
+    ln -s "$T/mnt/prefix" "$BASE/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn\ny' || fail "uninstall failed"
+    declined_is_kept "$T/source/prefix"
+    gone "$T/disk"
+}
+
+# The link to folders that are left goes, so a second run cannot know of them and must not claim otherwise.
+left_is_not_claimed_deleted() { # chat data folder, folder that is left
+    local first
+    first="$(cat "$OUT")"
+    exists "$1/drive_c/chat.db"
+    gone "$BASE"
+    run "$ROOT/uninstall.sh" <<< y || fail "second run failed"
+    exists "$1/drive_c/chat.db"
+    ! grep -q '^지웠어요' "$OUT" || { cat "$OUT"; fail "claims the data is deleted"; }
+    has "전에 다른 위치에 남긴 데이터가 있다면 그대로 있어요"
+    [[ "$first" == *"데이터 링크는 지웠으니"*"$2 ("* ]] || fail "first run does not say that the link is gone"
+}
+
+test_uninstall_again_after_declined_data() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    left_is_not_claimed_deleted "$T/disk/prefix" "$T/disk"
+}
+
+test_uninstall_again_after_declined_prefix() {
+    prepare_uninstall "$BASE" "$T/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    left_is_not_claimed_deleted "$T/prefix" "$T/prefix"
+}
+
+test_uninstall_again_after_delete_error() {
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    chmod 500 "$T/disk/prefix/drive_c"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
+    left_is_not_claimed_deleted "$T/disk/prefix" "$T/disk"
+}
+
+test_uninstall_tells_of_deleted_link_when_data_folder_stays() {
+    prepare_uninstall "$BASE" "$T/prefix"
+    mkdir "$BASE/locked"
+    touch "$BASE/locked/file"
+    chmod 500 "$BASE/locked"
+    ! run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "exit code hides the error"
+    exists "$T/prefix/drive_c/chat.db"
+    gone "$BASE/prefix"
+    [[ "$(cat "$OUT")" == *"데이터 링크는 지웠으니"*"$T/prefix ("* ]] || { cat "$OUT"; fail "does not say that the link is gone"; }
+}
+
+# What is mounted inside a folder is really somewhere else, so deleting the folder must not take it along.
+mount_is_left() { # file behind the mount, folder that stays, answers, reason if another
+    run "$ROOT/uninstall.sh" <<< "$3" || true
+    exists "$1"
+    has "$2 (${4:-안에 마운트된 곳이 있어서 지우지 않았어요}"
+    has "먼저 마운트를 해제하고 다시 실행해 주세요"
+    gone "$HOME/.local/bin/kakaotalk"
+    # Without the mount, the next run can finish.
+    MOUNT=()
+    run "$ROOT/uninstall.sh" <<< $'y\ny\ny' || { cat "$OUT"; fail "uninstall failed without the mount"; }
+    gone "$BASE"
+    gone "$HOME/.cache/kakaotalk-linux"
+    exists "$1"
+}
+
+test_uninstall_keeps_folder_mounted_in_data() {
+    mounted "$HOME/Documents" "$BASE/docs"
+    touch "$HOME/Documents/file"
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    mount_is_left "$HOME/Documents/file" "$BASE" y
+}
+
+test_uninstall_keeps_folder_mounted_in_cache() {
+    mounted "$HOME/Documents" "$HOME/.cache/kakaotalk-linux/docs"
+    touch "$HOME/Documents/file"
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    mount_is_left "$HOME/Documents/file" "$HOME/.cache/kakaotalk-linux" y "내려받은 설치 파일이 아닌 것도 있어서"
+}
+
+test_uninstall_keeps_folder_mounted_among_downloads() { # Its name does not tell.
+    mounted "$HOME/Documents" "$HOME/.cache/kakaotalk-linux/assets-v1"
+    touch "$HOME/Documents/file"
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    mount_is_left "$HOME/Documents/file" "$HOME/.cache/kakaotalk-linux" y
+}
+
+test_uninstall_keeps_folder_mounted_in_linked_data() {
+    mounted "$HOME/Documents" "$T/disk/docs"
+    touch "$HOME/Documents/file"
+    prepare_uninstall "$T/disk" "$T/disk/prefix"
+    mount_is_left "$HOME/Documents/file" "$T/disk" $'y\ny'
+    gone "$T/disk"
+}
+
+# The prefix is deleted while the data folder stays, which must not leave a broken link that stops the next run.
+test_uninstall_finishes_after_unmount_with_linked_prefix() {
+    mounted "$HOME/Documents" "$BASE/docs"
+    touch "$HOME/Documents/file"
+    prepare_uninstall "$BASE" "$T/prefix"
+    mount_is_left "$HOME/Documents/file" "$BASE" $'y\ny'
+    gone "$T/prefix"
+}
+
+test_uninstall_finishes_after_unmount_with_linked_data_and_prefix() {
+    mounted "$HOME/Documents" "$T/disk/docs"
+    touch "$HOME/Documents/file"
+    prepare_uninstall "$T/disk" "$T/prefix"
+    mount_is_left "$HOME/Documents/file" "$T/disk" $'y\ny\ny'
+    gone "$T/prefix"
+    gone "$T/disk"
+}
+
+test_uninstall_finishes_after_unmount_with_prefix_in_cache() {
+    mounted "$HOME/Documents" "$BASE/docs"
+    touch "$HOME/Documents/file"
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    rm -r "$BASE/prefix"
+    mkdir "$HOME/.cache/kakaotalk-linux/prefix"
+    ln -s "$HOME/.cache/kakaotalk-linux/prefix" "$BASE/prefix"
+    mount_is_left "$HOME/Documents/file" "$BASE" y
+}
+
+test_uninstall_keeps_link_to_empty_prefix() { # Perhaps where a drive goes.
+    mounted "$HOME/Documents" "$BASE/docs"
+    prepare_uninstall "$BASE" "$T/prefix"
+    rm -r "$T/prefix/drive_c"
+    ! run "$ROOT/uninstall.sh" <<< y || fail "exit code hides what is left"
+    [ -L "$BASE/prefix" ] || fail "prefix link should stay"
+}
+
+test_uninstall_keeps_data_mounted_in_prefix() { # A yes for the prefix is not yet one for the data folder.
+    mounted "$T/disk" "$T/prefix/mnt"
+    prepare_uninstall "$T/disk" "$T/prefix"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny\nn' || fail "exit code hides what is left"
+    exists "$T/disk/versions.env"
+    exists "$T/prefix/drive_c/chat.db"
+    [ -L "$BASE" ] || fail "data link should stay for the next run"
+}
+
+test_uninstall_refused_home_mounted_in_data() {
+    mounted "$HOME/drive_c" "$BASE/in"
+    prepare_uninstall "$BASE" "$HOME"
+    ! run "$ROOT/uninstall.sh" <<< y || { exists "$HOME/drive_c/chat.db"; fail "exit code hides what is left"; }
+    exists "$HOME/drive_c/chat.db"
+    has "  $HOME (다른 데이터도 있는 폴더라서 지우지 않았어요)"
+    has "$BASE (안에 마운트된 곳이 있어서 지우지 않았어요"
+}
+
+test_uninstall_declined_folder_with_unrelated_mount() { # A no for it must not keep the rest.
+    mounted "$HOME/Documents" "$T/prefix/docs"
+    touch "$HOME/Documents/file"
+    prepare_uninstall "$BASE" "$T/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || { cat "$OUT"; fail "uninstall failed"; }
+    declined_is_kept "$T/prefix"
+    exists "$HOME/Documents/file"
+    gone "$BASE"
+    has "폴더째 지우면 마운트한 원래 폴더의 파일까지 지워져요"
+    hasnt "다시 실행해 주세요" # It would not find the folder.
+}
+
+test_uninstall_data_mounted_in_refused_home() {
+    mounted "$BASE/real" "$HOME/drive_c"
+    prepare_uninstall "$BASE" "$HOME"
+    mv "$HOME/drive_c/chat.db" "$BASE/real/" # The same place, once mounted.
+    run "$ROOT/uninstall.sh" <<< y || { cat "$OUT"; fail "uninstall failed"; }
+    exists "$BASE/real/chat.db"
+    has "$BASE (지우지 않은 폴더에 마운트돼 있어서 남겨 뒀어요)"
+}
+
+declined_stays_after_second_run() { # where the declined folder is also mounted
+    mounted "$T/prefix/drive_c" "$1"
+    prepare_uninstall "$BASE" "$T/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || true
+    exists "$T/prefix/drive_c/chat.db"
+    run "$ROOT/uninstall.sh" <<< y || true
+    exists "$T/prefix/drive_c/chat.db"
+    has "$HOME/.cache/kakaotalk-linux ("
+}
+
+test_uninstall_again_with_declined_mounted_in_cache() {
+    declined_stays_after_second_run "$HOME/.cache/kakaotalk-linux/mnt"
+}
+
+test_uninstall_again_with_declined_mounted_as_cache() {
+    declined_stays_after_second_run "$HOME/.cache/kakaotalk-linux"
+}
+
+test_uninstall_again_with_declined_inside_cache() {
+    prepare_uninstall "$BASE" "$HOME/.cache/kakaotalk-linux/prefix"
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    run "$ROOT/uninstall.sh" <<< y || fail "second run failed"
+    exists "$HOME/.cache/kakaotalk-linux/prefix/drive_c/chat.db"
+    has "$HOME/.cache/kakaotalk-linux (내려받은 설치 파일이 아닌 것도 있어서 지우지 않았어요)"
+}
+
+# Mounts around or right at the folders are ordinary, and must not get in the way.
+test_uninstall_home_on_mount() {
+    mounted "$T/disk" "$HOME"
+    (HOME="$T/disk" BASE="$T/disk/.local/share/kakaotalk-linux"; prepare_uninstall "$BASE" "$BASE/prefix")
+    run "$ROOT/uninstall.sh" <<< y || { cat "$OUT"; fail "uninstall failed"; }
+    gone "$T/disk/.local/share/kakaotalk-linux"
+    gone "$T/disk/.local/bin/kakaotalk"
+    gone "$T/disk/.cache/kakaotalk-linux"
+    has "지웠어요."
+    hasnt "아래 위치"
+}
+
+test_uninstall_linked_to_mount_point() {
+    mounted "$T/source" "$T/drive"
+    prepare_uninstall "$T/source" "$T/source/prefix"
+    ln -sfn "$T/drive" "$BASE"
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || { cat "$OUT"; fail "uninstall failed"; }
+    gone "$T/source/prefix"
+    gone "$BASE"
+    has "지웠어요."
+    hasnt "아래 위치"
+}
+
+test_uninstall_data_folder_is_mount_point() { # Emptied, though the folder itself cannot go.
+    mounted "$T/source" "$BASE"
+    prepare_uninstall "$T/source.new" "$T/source.new/prefix"
+    rm "$BASE/kakaotalk-linux" 2>/dev/null || true
+    mv "$T/source.new/prefix" "$T/source/"
+    ! run "$ROOT/uninstall.sh" <<< y || fail "exit code hides what is left"
+    gone "$T/source/prefix"
+    hasnt "마운트"
+}
+
+test_uninstall_cache_folder_is_mount_point() {
+    mounted "$T/cache" "$HOME/.cache/kakaotalk-linux"
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    touch "$T/cache/umu-1.4.4.tar" "$T/cache/GE-Proton10-1.tar.gz.part" "$T/cache/KakaoTalk_Setup.exe"
+    mkdir "$T/cache/assets-v0.3.3"
+    ! run "$ROOT/uninstall.sh" <<< y || fail "exit code hides what is left"
+    [ -z "$(ls -A "$T/cache")" ] || fail "downloads should be gone"
+    gone "$BASE"
+}
+
+install_explains_broken_link() { # link, its target
+    ! run "$T/src/install.sh" || fail "install passed without the data folder"
+    has "링크: $1 -> $2"
+    has "링크만 지우고 다시 실행하세요"
+    hasnt "File exists"
+    [ -L "$1" ] || fail "link should stay: $1"
+    gone "$2"
+    gone "$HOME/.local/bin/kakaotalk"
+    [ "$(setups)" = 0 ] || fail "setup ran without the data folder"
+    # The command it shows must work as it is.
+    (eval "$(grep '^    rm -- ' "$OUT")")
+    gone "$1"
+}
+
+test_install_explains_missing_data() {
+    prepare_install
+    mv "$BASE" "$T/unmounted"
+    ln -s "$T/disk" "$BASE"
+    install_explains_broken_link "$BASE" "$T/disk"
+    mv "$T/unmounted" "$T/disk"
+    ln -s "$T/disk" "$BASE"
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed with the folder back"; }
+    exists "$T/disk/prefix/drive_c/Program Files/Kakao/KakaoTalk/finished"
+}
+
+test_install_explains_unreadable_folder() {
+    local link
+    prepare_install
+    mv "$BASE" "$T/disk"
+    mkdir "$T/prefix"
+    ln -s "$T/disk" "$BASE"
+    ln -s "$T/prefix" "$BASE/prefix"
+    for link in "$BASE/prefix" "$BASE"; do
+        chmod 000 "$(readlink "$link")"
+        ! run "$T/src/install.sh" || fail "install passed without access"
+        has "링크: $link -> $(readlink "$link")"
+        has "접근 권한도 확인한 뒤"
+        chmod 700 "$(readlink "$link")"
+    done
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed with access back"; }
+}
+
+test_install_to_new_linked_prefix() { # As the message says for a first install.
+    prepare_install
+    ln -s "$T/new" "$BASE/prefix"
+    ! run "$T/src/install.sh" || fail "install made the folder, maybe in place of a drive"
+    has "그 폴더를 먼저 만들고 다시 실행해 주세요"
+    gone "$T/new"
+    mkdir "$T/new"
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed with the folder made"; }
+    exists "$T/new/drive_c/Program Files/Kakao/KakaoTalk/finished"
+}
+
+test_install_explains_missing_prefix() {
+    prepare_install
+    ln -s "$T/prefix" "$BASE/prefix"
+    install_explains_broken_link "$BASE/prefix" "$T/prefix"
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed without the link"; }
+    exists "$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk/finished"
+}
+
+test_uninstall_deletes_cache_made_by_install() { # Whatever names install.sh gives its downloads.
+    prepare_install
+    (cd "$T/assets" && sha256sum -- * > SHA256SUMS)
+    mv "$HOME/.cache/kakaotalk-linux/umu-1.tar" "$T/assets/umu-launcher-1-zipapp.tar"
+    stub curl << STUB
+file="$T/assets/\$(basename "\${*: -1}")"
+while [ "\$1" != -o ]; do shift; done
+if [ -f "\$file" ]; then cp "\$file" "\$2"; else echo setup > "\$2"; fi
+STUB
+    # The setup is deleted once it worked, so let it fail.
+    ! TEST_ASSETS='' SETUP_FAILS=1 run "$T/src/install.sh" || fail "install passed though the setup failed"
+    [ "$(setups)" = 1 ] || { cat "$OUT"; fail "install did not get to the setup"; }
+    [ "$(find "$HOME/.cache/kakaotalk-linux" -mindepth 1 -maxdepth 1 | wc -l)" = 3 ] || fail "expected 3 downloads"
+    run "$ROOT/uninstall.sh" <<< y || { cat "$OUT"; fail "uninstall failed"; }
+    gone "$HOME/.cache/kakaotalk-linux"
+    has "지웠어요."
+    hasnt "아래 위치"
+}
+
+test_reinstall_after_uninstall() {
+    prepare_install
+    cp -R "$BASE" "$T/disk"
+    cp -R "$HOME/.cache/kakaotalk-linux" "$T/cache"
+    rm -r "$BASE"
+    ln -s "$T/disk" "$BASE"
+    run "$T/src/install.sh" || { cat "$OUT"; fail "install failed"; }
+    run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
+    # Stands in for downloading again.
+    cp -R "$T/cache" "$HOME/.cache/kakaotalk-linux"
+    mkdir "$BASE"
+    cp -R "$T/disk/GE-Test" "$BASE/"
+    run "$T/src/install.sh" || { cat "$OUT"; fail "reinstall failed"; }
+    exists "$BASE/prefix/drive_c/Program Files/Kakao/KakaoTalk/finished"
+    exists "$T/disk/prefix/drive_c/Program Files/Kakao/KakaoTalk/finished"
+}
+
 test_install_finishes_with_read_only_fcitx_config() {
     prepare_install
     stub fcitx5 <<< 'exit 0'
@@ -705,6 +1125,13 @@ for name in $(compgen -A function test_); do
     (set -e; setup "$name"; "$name")
     status=$?
     set -e
-    if [ "$status" = 0 ]; then echo "ok   $name"; else echo "FAIL $name"; FAILED=1; fi
+    if [ "$status" = 0 ]; then
+        echo "ok   $name"
+    elif [ "$status" = 77 ]; then
+        echo "SKIP $name (not allowed to bind mount here)"
+    else
+        echo "FAIL $name"
+        FAILED=1
+    fi
 done
 exit "$FAILED"
