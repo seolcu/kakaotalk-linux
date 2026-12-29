@@ -890,6 +890,28 @@ test_uninstall_finishes_after_unmount_with_prefix_in_cache() {
     mount_is_left "$HOME/Documents/file" "$BASE" y
 }
 
+# The same, when the link cannot be deleted in the first run.
+finishes_with_access_back() { # prefix folder
+    prepare_uninstall "$BASE" "$1"
+    chmod 500 "$BASE"
+    ! run "$ROOT/uninstall.sh" <<< $'y\ny' || fail "exit code hides the error"
+    gone "$1/drive_c"
+    has "$BASE (지우지 못했어요)"
+    chmod 700 "$BASE"
+    run "$ROOT/uninstall.sh" <<< y || { cat "$OUT"; fail "uninstall failed with access back"; }
+    gone "$BASE"
+    has "지웠어요."
+    hasnt "아래 위치"
+}
+
+test_uninstall_finishes_after_read_only_data_folder() {
+    finishes_with_access_back "$T/prefix"
+}
+
+test_uninstall_finishes_after_read_only_data_folder_with_prefix_in_cache() {
+    finishes_with_access_back "$HOME/.cache/kakaotalk-linux/prefix"
+}
+
 test_uninstall_keeps_link_to_empty_prefix() { # Perhaps where a drive goes.
     mounted "$HOME/Documents" "$BASE/docs"
     prepare_uninstall "$BASE" "$T/prefix"
@@ -937,6 +959,46 @@ test_uninstall_data_mounted_in_refused_home() {
     has "$BASE (지우지 않은 폴더에 마운트돼 있어서 남겨 뒀어요)"
 }
 
+# The home folder is refused, and what is mounted in it must stay whichever link leads to the home folder.
+mounted_in_refused_home_stays() { # chat data file, folder that stays, link to it
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || { cat "$OUT"; fail "uninstall failed"; }
+    exists "$1"
+    has "  $HOME (다른 데이터도 있는 폴더라서 지우지 않았어요)"
+    has "  $2 (지우지 않은 폴더에 마운트돼 있어서 남겨 뒀어요)"
+    has "먼저 마운트를 해제하고 다시 실행해 주세요"
+    [ -L "$3" ] || fail "link should stay for the next run: $3"
+    MOUNT=()
+    run "$ROOT/uninstall.sh" <<< $'y\ny' || { cat "$OUT"; fail "uninstall failed without the mount"; }
+    gone "$2"
+    gone "$BASE"
+}
+
+test_uninstall_linked_data_mounted_in_refused_home() {
+    mounted "$T/disk/real" "$HOME/drive_c"
+    prepare_uninstall "$T/disk" "$HOME"
+    mv "$HOME/drive_c/chat.db" "$T/disk/real/" # The same place, once mounted.
+    mounted_in_refused_home_stays "$T/disk/real/chat.db" "$T/disk" "$BASE"
+}
+
+test_uninstall_linked_prefix_mounted_in_refused_home() {
+    mounted "$T/prefix/drive_c" "$HOME/drive_c"
+    prepare_uninstall "$HOME" "$T/prefix"
+    mounted_in_refused_home_stays "$T/prefix/drive_c/chat.db" "$T/prefix" "$HOME/prefix"
+}
+
+test_uninstall_without_mount_information() {
+    mounted "$T/disk" "$T/mnt"
+    # shellcheck disable=SC2016
+    MOUNT+=(bash -c 'mount -t tmpfs none /proc && exec "$@"' _)
+    prepare_uninstall "$T/disk" "$T/disk/real"
+    rm "$BASE/prefix"
+    ln -s "$T/mnt/real" "$BASE/prefix"
+    ! run "$ROOT/uninstall.sh" <<< $'y\nn\ny' || { exists "$T/disk/real/drive_c/chat.db"; fail "exit code hides the error"; }
+    exists "$T/disk/real/drive_c/chat.db"
+    exists "$HOME/.local/bin/kakaotalk"
+    has "마운트 정보(/proc/self/mountinfo)를 읽을 수 없어서 아무것도 지우지 않았어요"
+}
+
 declined_stays_after_second_run() { # where the declined folder is also mounted
     mounted "$T/prefix/drive_c" "$1"
     prepare_uninstall "$BASE" "$T/prefix"
@@ -960,7 +1022,18 @@ test_uninstall_again_with_declined_inside_cache() {
     run "$ROOT/uninstall.sh" <<< $'y\nn' || fail "uninstall failed"
     run "$ROOT/uninstall.sh" <<< y || fail "second run failed"
     exists "$HOME/.cache/kakaotalk-linux/prefix/drive_c/chat.db"
-    has "$HOME/.cache/kakaotalk-linux (내려받은 설치 파일이 아닌 것도 있어서 지우지 않았어요)"
+    has "$HOME/.cache/kakaotalk-linux (내려받은 설치 파일이 아닌 것도 있어서 지우지 않았어요"
+    has "대화 데이터가 남아 있을 수 있으니"
+}
+
+test_uninstall_names_other_file_in_cache() { # Such as one from a file manager. It is no chat data.
+    prepare_uninstall "$BASE" "$BASE/prefix"
+    touch "$HOME/.cache/kakaotalk-linux/umu-1.tar" "$HOME/.cache/kakaotalk-linux/.directory"
+    run "$ROOT/uninstall.sh" <<< y || { cat "$OUT"; fail "uninstall failed"; }
+    exists "$HOME/.cache/kakaotalk-linux/.directory"
+    gone "$BASE"
+    has "$HOME/.cache/kakaotalk-linux (내려받은 설치 파일이 아닌 것도 있어서 지우지 않았어요: .directory)"
+    hasnt "대화 데이터가 남아 있을 수 있으니"
 }
 
 # Mounts around or right at the folders are ordinary, and must not get in the way.
